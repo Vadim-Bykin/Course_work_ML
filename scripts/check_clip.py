@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image, ImageDraw
+from safetensors import safe_open
 
 if __package__:
     from .check_environment import configure_fp32, select_device
@@ -26,6 +27,10 @@ TEXTS = [
 ]
 ATOL, RTOL = 1e-4, 1e-3
 NORM_TOL, COS_TOL = 1e-5, 1e-6
+POSITION_BUFFERS = {
+    "text_model.embeddings.position_ids",
+    "vision_model.embeddings.position_ids",
+}
 
 
 def verify_files(directory: Path, hashes: dict[str, str]) -> None:
@@ -39,6 +44,37 @@ def verify_files(directory: Path, hashes: dict[str, str]) -> None:
             raise ValueError(f"Не совпадает SHA-256 файла {name}. Загрузка модели остановлена.")
     if {p.name for p in directory.iterdir()} != set(hashes):
         raise ValueError("В каталоге ревизии есть непроверенные файлы")
+
+
+def verify_loading(model: torch.nn.Module, info: dict[str, set | list], weights: Path) -> None:
+    """Сверить отчёт Transformers и восстановленные тензоры до переноса на GPU."""
+    for field in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
+        if field not in info or not isinstance(info[field], (set, list)):
+            raise RuntimeError(f"Некорректный отчёт загрузки CLIP, поле {field}")
+        if info[field]:
+            raise RuntimeError(f"Ошибка загрузки CLIP, {field}: {info[field]}")
+
+    parameters = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+    with safe_open(weights, framework="pt", device="cpu") as checkpoint:
+        keys = set(checkpoint.keys())
+        missing = parameters.keys() - keys
+        if missing:
+            raise RuntimeError(f"В Safetensors отсутствуют параметры: {sorted(missing)}")
+        # Transformers скрывает position_ids в отчёте. Проверяем точные имена и значения.
+        extra = keys - parameters.keys()
+        unknown = extra - (POSITION_BUFFERS & buffers.keys())
+        if unknown:
+            raise RuntimeError(f"Лишние ключи Safetensors: {sorted(unknown)}")
+        for name in sorted(keys):
+            actual = parameters[name] if name in parameters else buffers[name]
+            expected = checkpoint.get_tensor(name)
+            if actual.dtype != expected.dtype or not torch.equal(actual, expected):
+                raise RuntimeError(
+                    f"Тензор {name} не совпадает с Safetensors по типу, форме или данным"
+                )
+    print(f"Загрузка CLIP без ошибок · сверено параметров: {len(parameters)}")
+    print("Сверены служебные буферы:", ", ".join(sorted(extra)) or "нет")
 
 
 def parameter_hash(model: torch.nn.Module) -> str:
@@ -136,13 +172,16 @@ def run(request: str, compare_cpu: bool = False, cache: Path = CACHE) -> None:
     processor = CLIPProcessor.from_pretrained(
         directory, local_files_only=True, trust_remote_code=False
     )
-    model = CLIPModel.from_pretrained(
+    model, loading_info = CLIPModel.from_pretrained(
         directory,
         local_files_only=True,
         trust_remote_code=False,
         use_safetensors=True,
+        output_loading_info=True,
+        ignore_mismatched_sizes=False,
         dtype=torch.float32,
     )
+    verify_loading(model, loading_info, directory / "model.safetensors")
     model.eval().requires_grad_(False)
     if (
         model.config.projection_dim != config["projection_dim"]

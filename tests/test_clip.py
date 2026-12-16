@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from scripts import check_clip as clip
 
@@ -18,6 +19,49 @@ def test_wrong_hash(tmp_path: Path) -> None:
     (tmp_path / "model.safetensors").write_bytes(b"invalid")
     with pytest.raises(ValueError, match="SHA-256"):
         clip.verify_files(tmp_path, {"model.safetensors": "0" * 64})
+
+
+@pytest.fixture
+def loading_info() -> dict[str, set | list]:
+    return {
+        "missing_keys": set(),
+        "unexpected_keys": set(),
+        "mismatched_keys": set(),
+        "error_msgs": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "field", ["missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"]
+)
+def test_loading_error_stops_before_file_access(
+    tmp_path: Path, loading_info: dict[str, set | list], field: str
+) -> None:
+    loading_info[field] = ["visual_projection.weight"]
+    with pytest.raises(RuntimeError, match=field):
+        clip.verify_loading(torch.nn.Linear(2, 1), loading_info, tmp_path / "absent.safetensors")
+
+
+def test_checkpoint_even_with_clean_report(
+    tmp_path: Path, loading_info: dict[str, set | list]
+) -> None:
+    model = torch.nn.Linear(2, 1)
+    weights = tmp_path / "tiny.safetensors"
+    state = model.state_dict()
+    save_file(state, weights)
+    clip.verify_loading(model, loading_info, weights)
+
+    save_file({"weight": state["weight"]}, weights)
+    with pytest.raises(RuntimeError, match="bias"):
+        clip.verify_loading(model, loading_info, weights)
+
+    save_file({**state, "other.position_ids": torch.arange(2)}, weights)
+    with pytest.raises(RuntimeError, match=r"other\.position_ids"):
+        clip.verify_loading(model, loading_info, weights)
+
+    save_file({**state, "weight": state["weight"] + 1}, weights)
+    with pytest.raises(RuntimeError, match="weight"):
+        clip.verify_loading(model, loading_info, weights)
 
 
 def test_unavailable_cuda(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
