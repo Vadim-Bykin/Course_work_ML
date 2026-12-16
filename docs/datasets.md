@@ -1,6 +1,6 @@
 # Данные CLIP Lab
 
-**16 декабря 2026 года.** Э2.2 принят. [Все три версии](#технические-версии) технически подготовлены. Э2.3 ожидает итогового ревью. Решение по аудиту конкретной версии и проверка окончательного комплекта остаются на Э2.4.
+**16 декабря 2026 года.** Э2.1–Э2.3 приняты. [Итоговый комплект](../configs/datasets.lock.json) воспроизведён в двух каталогах на одном ноутбуке. Э2.4 и Э2 ожидают итогового ревью. [Инструкция для другого компьютера](#воспроизведение-на-другом-компьютере).
 
 ## Утверждённые поставки
 
@@ -36,7 +36,7 @@
 
 Исходные URL закреплены в [конфигурации](../configs/datasets.lock.json). Для CIFAR-10 конечный хост — `cave.cs.toronto.edu`, для обоих архивов Zenodo адреса сохранились. Копии TorchGeo переадресованы на `huggingface.co/api/resolve-cache` той же ревизии. Для [CSV MedMNIST](https://drive.google.com/drive/folders/1A_99qH_c-J0p_SatwSiaP_i1CvLUOzVo) конечный хост — `drive.usercontent.google.com`. Полные адреса с параметрами и датами хранятся в локальных квитанциях `cifar10.json`, `eurosat_rgb.json`, `bloodmnist_224.json`, `torchgeo_{train,val,test}.json` и `bloodmnist_metadata.json` в `data/reports/`.
 
-Перед загрузкой оценка составляла около 1,765 ГБ для архивов и 3,089 ГБ для всех RGB при полной подготовке. Фактически три архива занимают 1 805 442 547 байт. На момент проверки под `data/` зафиксированы следующие размеры. Выделение измерено суммой Windows FileStandardInfo.AllocationSize для файлов без учёта служебных структур каталогов. Пиковое использование диска при подготовке не измерялось.
+Перед загрузкой оценка составляла около 1,765 ГБ для архивов и 3,089 ГБ для всех RGB при полной подготовке. Фактически три архива занимают 1 805 442 547 байт. До повтора Э2.4 под `data/` зафиксированы следующие размеры. Выделение измерено суммой Windows FileStandardInfo.AllocationSize для файлов без учёта служебных структур каталогов. Пиковое использование диска при подготовке не измерялось.
 
 | Каталог | Длина файлов, байт | Выделено, байт |
 |---|---:|---:|
@@ -143,7 +143,7 @@
 
 ### Продолжение после перерыва
 
-На момент сверки нет файлов `.part` или `.tmp`. В `staging/cifar10-8ae1vamg/pending` сохранился только `run.json` первой попытки, в `staging/bloodmnist_224-o3omnosv/pending` — сведения о запуске и аудит. Оба каталога остаются вне `prepared/`. Сначала сверить локальные квитанции, файлы и паспорта опубликованных версий. Повторно получать проверенные архивы не требуется. В lock-файле `prepared` пуст, `approved_eurosat_method` равен `torchgeo-published`, `audit_reviews` отсутствует.
+На момент сверки нет файлов `.part` или `.tmp`. В `staging/cifar10-8ae1vamg/pending` сохранился только `run.json` первой попытки, в `staging/bloodmnist_224-o3omnosv/pending` — сведения о запуске и аудит. Оба каталога остаются вне `prepared/`. Для проверки готового комплекта используйте `verify-lock` и `dataset_integration`. Каталоги Э2.3 и Э2.4 сохраняются до ревью. Не перезаписывайте корректные файлы.
 
 ## Интерфейс и адаптеры
 
@@ -179,7 +179,7 @@
 
 ```text
 raw/<dataset_id>/<имя архива>
-split_sources/eurosat_rgb/{google,torchgeo}/
+split_sources/eurosat_rgb/torchgeo/
 staging/<временный каталог>/
 prepared/<dataset_id>/<prepared_version>/
     manifest.json
@@ -210,7 +210,7 @@ prepared/<dataset_id>/<prepared_version>/
 
 ## Идентификаторы и воспроизводимость
 
-**P2-05.** [datasets.lock.json](../configs/datasets.lock.json) имеет `schema_version=1`, утверждённые `sources`, сведения `eurosat_candidate` и пока пустой объект `prepared`. По каждому набору в `prepared` будут зафиксированы `prepared_version`, локальный SHA-256 архива, происхождение разбиения и SHA-256 значимых файлов, включая словарь, списки, эталоны, изображения и аудит. [Условия фиксации](#допуск-к-исследовательскому-комплекту) проверяются при сборке и при повторной сверке.
+**P2-05.** [datasets.lock.json](../configs/datasets.lock.json) имеет `schema_version=1`, утверждённые `sources`, сведения `eurosat_candidate` и записи `prepared` для трёх наборов. По каждому набору в `prepared` зафиксированы `prepared_version`, локальный SHA-256 архива, происхождение разбиения и SHA-256 значимых файлов, включая словарь, списки, эталоны, изображения и аудит. [Условия фиксации](#допуск-к-исследовательскому-комплекту) проверяются при сборке и при повторной сверке.
 
 **P2-06.** Канонический JSON — UTF-8 без BOM, отсортированные ключи, без пробелов между элементами, без экранирования не-ASCII и без NaN. Хешируется представление без завершающего перевода строки. При записи JSON добавляется LF. CSV — UTF-8 без BOM, разделитель запятая, минимальное заключение в двойные кавычки, фиксированный заголовок и LF. Формат NPY 1.0, порядок C.
 
@@ -269,8 +269,29 @@ verify_lock(candidate, [path], expected=expected)
 
 1. Проверить SHA-256 закреплённых списков TorchGeo, их соответствие RGB v2 и хеши нормализованных имён по частям. Сверка с Google требуется только для отдельного метода `google-research`.
 2. При отдельном согласовании резерва указать `D03` до подготовки с `--d03`. Проверка воспроизводит назначение объектов 70/15/15 с двумя значениями `random_state=42` и сверяет параметры и состав. Подмена метода или автоматическая смена протокола исключены.
-3. На Э2.4 разобрать замечания, документировать ограничения и решения. Передать полный набор путей к опубликованным версиям в `build_lock(read_lock(), paths)`. Функция возвращает кандидата в памяти. Просмотреть изменения перед сохранением.
-4. На Э2.4 повторить подготовку и выполнить `verify_lock(read_lock(), paths)` и интеграционные проверки. Сверка заново проверяет решения и спецификации. Пустой или неполный комплект не подтверждает воспроизводимость.
+3. Решение пользователя по 17 парам BloodMNIST зафиксировано в `audit_reviews.bloodmnist_224`. При сборке Э2.4 `build_lock()` получил исходные параметры, это решение и три пути к версиям. До записи проверены состав кандидата, хеши и соответствие повторному комплекту.
+4. При воспроизведении использовать уже зафиксированный lock-файл. `verify_lock(read_lock(), paths)` заново проверяет спецификации, решение и содержимое. Не изменять ожидаемые хеши при расхождении. Сохранить обе версии, назвать первый несовпадающий файл и установить причину.
+
+## Результаты Э2.4
+
+На ноутбуке с Python 3.12.16, NumPy 2.5.5 и Pillow 13.0.0 повторили подготовку на коммите `97be7dbdb86ac1b943d11910dee28e884ddf8be6`. По очереди запускали `prepare_dataset` в изначально пустом `data/reproducibility/`. Сравнивали `data/prepared/` и `data/reproducibility/prepared/` в отдельных процессах после публикации каждой версии.
+
+Во время подготовки временный обработчик событий Python запрещал открывать файлы и перечислять каталоги под `data/` за пределами нового корня и разрешённых входов текущего набора. Прежние версии, отчёты, CSV MedMNIST и исторический `data/staging/` не использовались. Для BloodMNIST единственным открытым исходным файлом данных был NPZ. Исходная сводка аудита и таблица повторов воспроизведены из него, проверены по закреплённым хешам. Старая диагностика сохранена.
+
+| Набор | Совпало файлов с паспортом | Проверено байт на комплект | Отличия в run.json |
+|---|---:|---:|---|
+| CIFAR-10 | 12 | 203 794 191 | Время и ревизия |
+| EuroSAT RGB | 15 | 342 300 886 | Время и ревизия |
+| BloodMNIST 224 | 15 | 2 578 258 558 | Время и ревизия |
+| **Всего** | **42** | **3 124 353 635** | |
+
+[Версии и хеши паспортов](#технические-версии) совпали. Выполнены потоковое побайтовое сравнение и независимое вычисление SHA-256 трёх паспортов и 39 артефактов. Проверены словари, части и распределения классов, списки, эталоны, NPY, происхождение, дубликаты, группы и отчёты аудита. В трёх `run.json` различаются только `created_utc` и `code_revision`. Локальные результаты сравнения по файлам сохранены в `data/reports/<dataset_id>.reproducibility.json`.
+
+Пользователь подтвердил сохранение полного состава BloodMNIST без коррекции меток. Решение `retain` привязано к версии `7266c017…` и окончательному SHA-256 отчёта `1015d36af7ecbfb3295c84d962f2503f9ba21ba823815de10439d373a3add8e0`. Сохраняются один конфликт, 17 групп точных совпадений, 34 затронутых объекта и анализ чувствительности без шести тестовых ID. Флаг `review_required` остаётся в исходном паспорте. Полное обоснование хранится в [lock-файле](../configs/datasets.lock.json). Оба комплекта прошли `verify_lock` с этим файлом.
+
+Отдельный запуск `python -m pytest -q -m dataset_integration` прошёл на исходном комплекте. Тест проверил опубликованные MD5 и локальные SHA-256 трёх архивов, SHA-256 трёх списков TorchGeo и полную сверку версий через `verify_lock`. Для второго комплекта выполнена прямая проверка `verify_lock`.
+
+Повторная копия занимает 3 124 354 124 байта с учётом `run.json`, выделено 3 124 426 672 байта. Включая обе копии, архивы, списки, сохранённый staging и отчёты, под `data/` находится 8 056 884 962 байта, выделено 8 057 110 248 байт. Пик не измерялся. Проверка на другом компьютере пока не проводилась.
 
 ## Команды из корня репозитория
 
@@ -286,15 +307,107 @@ $python = ".\.venv\Scripts\python.exe"
 & $python -m scripts.prepare_datasets --help
 ```
 
-Пример для последующего воспроизведения на Э2.4 после разрешения пользователя. [CLI](../scripts/prepare_datasets.py) не обращается к сети. Команда `prepare` печатает путь к версии. Проверять код возврата каждой команды и при ошибке остановиться.
+## Воспроизведение на другом компьютере
+
+### 1. Получить и проверить входные файлы
+
+Используйте одну ревизию проекта с заполненным [datasets.lock.json](../configs/datasets.lock.json) и [окружение Э1](environment.md#установка-на-втором-компьютере). Команды ниже выполняются из корня проекта в одной сессии PowerShell на Windows. Для подготовки достаточно кода, конфигурации, трёх архивов и трёх закреплённых списков TorchGeo. Старые паспорта, массивы, списки объектов, эталоны, отчёты и `data/staging/` не переносить. Для чистого повтора начните с пустого каталога выходных данных. При планировании места учитывайте временный поток RGB до 2,573 ГБ сверх архивов и готовых версий.
+
+Если файлы уже доступны локально, разместите их по путям ниже. Блок сверяет имеющиеся файлы и получает по HTTPS только отсутствующие. URL архивов берутся из `sources`, URL списков с полной ревизией из `prepared.eurosat_rgb.partition.files`. Сверяются опубликованные MD5 архивов и SHA-256 TorchGeo, а также зафиксированные локальные SHA-256 архивов. [Таблица размеров и контрольных сумм](#полученные-файлы-и-расход-диска) позволяет проверить их вручную. При ошибке остановитесь и сохраните диагностику. Не подменяйте источник и не используйте частичный файл.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$python = ".\.venv\Scripts\python.exe"
+$lock = Get-Content -Raw -Encoding utf8 configs/datasets.lock.json | ConvertFrom-Json
+& $python -m pip check
+if ($LASTEXITCODE -ne 0) { throw 'Проверка окружения не пройдена' }
+
+function Confirm-ClipLabSource([string]$Url, [string]$File, [string]$Sha256, [string]$Md5) {
+    $candidate = $File
+    if (-not (Test-Path -LiteralPath $File)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $File) | Out-Null
+        $candidate = "$File.part"
+        if (Test-Path -LiteralPath $candidate) { throw "Незавершённый файл $candidate" }
+        curl.exe --fail --location --proto '=https' --proto-redir '=https' --output $candidate $Url
+        if ($LASTEXITCODE -ne 0) { throw "Ошибка получения $Url" }
+    }
+    if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $Sha256) {
+        throw "Несовпадение SHA-256 $candidate"
+    }
+    if ($Md5 -and (Get-FileHash -LiteralPath $candidate -Algorithm MD5).Hash -ne $Md5) {
+        throw "Несовпадение MD5 $candidate"
+    }
+    if ($candidate -ne $File) { Move-Item -LiteralPath $candidate -Destination $File }
+}
+
+foreach ($id in 'cifar10', 'eurosat_rgb', 'bloodmnist_224') {
+    $src = $lock.sources.$id
+    $path = "data/raw/$id/$($src.filename)"
+    Confirm-ClipLabSource $src.url $path $lock.prepared.$id.local_sha256 $src.md5
+    if ($id -eq 'eurosat_rgb') {
+        foreach ($part in 'train', 'val', 'test') {
+            $url = $lock.prepared.eurosat_rgb.partition.files.$part.torchgeo_url
+            $path = "data/split_sources/eurosat_rgb/torchgeo/eurosat-$part.txt"
+            Confirm-ClipLabSource $url $path $lock.eurosat_candidate.mirror_sha256.$part
+        }
+    }
+}
+```
+
+### 2. Подготовить и проверить три версии
+
+[CLI](../scripts/prepare_datasets.py) работает локально. Команда `prepare` проверяет версию до публикации и выводит путь к ней. Сопоставьте последние компоненты путей и SHA-256 паспортов с [таблицей версий](#технические-версии). При ошибке не продолжайте подготовку.
 
 ```powershell
 $c = & $python -m scripts.prepare_datasets prepare cifar10 data/raw/cifar10/cifar-10-binary.tar.gz
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка подготовки CIFAR-10' }
 $e = & $python -m scripts.prepare_datasets prepare eurosat_rgb data/raw/eurosat_rgb/EuroSAT_RGB.zip --torchgeo data/split_sources/eurosat_rgb/torchgeo
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка подготовки EuroSAT' }
 $b = & $python -m scripts.prepare_datasets prepare bloodmnist_224 data/raw/bloodmnist_224/bloodmnist_224.npz
-& $python -m scripts.prepare_datasets validate $e
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка подготовки BloodMNIST' }
+foreach ($dir in $c, $e, $b) {
+    $dir
+    (Get-FileHash -LiteralPath (Join-Path $dir 'manifest.json') -Algorithm SHA256).Hash
+}
+& $python -m scripts.prepare_datasets verify-lock $c $e $b
+if ($LASTEXITCODE -ne 0) { throw 'Комплект расходится с lock-файлом' }
+& $python -m pytest -q -m dataset_integration
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка интеграционной проверки данных' }
 ```
 
-Опции `--torchgeo DIR`, `--lists GOOGLE TORCHGEO` и `--d03` взаимоисключающие. После проверки и фиксации полного комплекта доступны `& $python -m scripts.prepare_datasets verify-lock $c $e $b` и отдельный `& $python -m pytest -q -m dataset_integration`. Обычный Pytest исключает обе интеграционные категории.
+Для зафиксированного комплекта используйте только `--torchgeo`. Опции `--lists` и `--d03` относятся к другим протоколам. Предупреждение `prepare` о необходимости разбора совпадений BloodMNIST ожидаемо. Проверку решения по конкретной версии выполняет `verify-lock`. Интеграционный тест отдельно сверяет три исходных архива, все три локальных списка TorchGeo и весь комплект в стандартном `data/prepared/`. Обычный Pytest исключает обе интеграционные категории.
+
+Для независимого локального повтора укажите во всех трёх командах `prepare` одинаковый дополнительный аргумент `--root data/reproducibility` с новым пустым каталогом. Исходные пути оставьте прежними. Передайте три новых пути в `verify-lock`. Сравните с исходной версией паспорт и все файлы из `prepared.<dataset_id>.artifacts` по байтам и SHA-256. Сведения `run.json` рассматривайте отдельно. На текущем ноутбуке этот каталог уже занят проверенной копией Э2.4.
+
+### 3. При необходимости проверить происхождение BloodMNIST
+
+Вспомогательный [CSV MedMNIST](https://drive.google.com/drive/folders/1A_99qH_c-J0p_SatwSiaP_i1CvLUOzVo) используется только для сверки индексов и имён. Для него ниже указаны локальные суммы Э2.3. Файл не требуется адаптеру, `verify-lock` или интеграционному тесту. После первого блока выполните отдельно
+
+```powershell
+$csvUrl = 'https://drive.google.com/uc?export=download&id=1xgiIyKLTWziN09MV7vtF1Ly8WxrrI8p2'
+$csvFile = 'data/raw/bloodmnist_224/bloodmnist_split_info.csv'
+$csvSha = '78b86224eb9f9ea29ae4ca24bc41c5b857abc63ff906a964871f0dc6a37dcfad'
+Confirm-ClipLabSource $csvUrl $csvFile $csvSha '31b8dac2d5014474ab048b16ad78b580'
+@'
+from pathlib import Path
+import csv
+from clip_lab.datasets import BloodMnistAdapter
+
+path = Path("data/raw/bloodmnist_224/bloodmnist_split_info.csv")
+with path.open(encoding="utf-8", newline="") as stream:
+    reader = csv.DictReader(stream)
+    assert reader.fieldnames == ["split", "index", "image_id"]
+    rows = list(reader)
+spec = BloodMnistAdapter.spec
+expected = {(part, i) for part, size in spec.counts.items() for i in range(size)}
+assert len(rows) == len(expected) == len({row["image_id"] for row in rows})
+assert all(row["image_id"] for row in rows)
+assert {(r["split"], int(r["index"])) for r in rows} == expected
+print("OK", len(rows))
+'@ | & $python -
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка проверки CSV' }
+```
+
+Ожидается `OK 17092`. Это подтверждает покрытие индексов и уникальность имён в CSV. Пациентских групп в таблице нет. Пространственная независимость EuroSAT и отсутствие пересечения наборов с предобучением CLIP также не установлены. BloodMNIST предназначен для учебной работы.
 
 Подготовка данных не подтверждает готовность аппаратной платформы. На Э3 до E0 обязательна [проверка стационарного ПК](environment.md#проверка-стационарного-пк-перед-e0). В E0 вне test проверить реальные пакеты BloodMNIST 224, пики RAM и VRAM, размер пакета, время и допуски. До замеров согласовать способ измерения RAM и границы операций. D11 открыт.

@@ -80,7 +80,16 @@ def _lists(
     if lists.google is not None:
         lists.google.mkdir()
     lists.torchgeo.mkdir()
-    pins = read_lock()
+    # Искусственный комплект EuroSAT не наследует версии и решения других наборов.
+    config = read_lock()
+    pins = {
+        "schema_version": config["schema_version"],
+        "sources": {"eurosat_rgb": adapter.spec.source},
+        "approved_eurosat_method": config["approved_eurosat_method"],
+        "eurosat_candidate": config["eurosat_candidate"],
+        "torchgeo_normalized_sha256": {},
+        "prepared": {},
+    }
     for part, start, end in (("train", 0, 6), ("val", 6, 8), ("test", 8, 10)):
         names = [f"{label}_{i}.jpg" for label, _ in adapter.spec.classes for i in range(start, end)]
         if part == "test":
@@ -125,7 +134,7 @@ def test_torchgeo_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert file["torchgeo_local_sha256"] == partition["pins"]["mirror_sha256"][part]
         assert partition["pins"]["revision"] in file["torchgeo_url"]
     expected = {"eurosat_rgb": adapter.spec}
-    pins = dict(splits.read_lock(), sources={"eurosat_rgb": adapter.spec.source})
+    pins = splits.read_lock()
     lock = build_lock(pins, [path], expected=expected)
     verify_lock(lock, [path], expected=expected)
     for operation in (build_lock, verify_lock):
