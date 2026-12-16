@@ -35,7 +35,11 @@ class Cifar10Adapter:
             )
             require(files[meta].size <= 1024, "Размер словаря CIFAR-10")
             with tar.extractfile(files[meta]) as stream:
-                names = stream.read().decode("ascii").splitlines()
+                dictionary = stream.read().decode("ascii")
+            # В официальном batches.meta.txt за десятым именем следуют два LF.
+            if dictionary.endswith("\n\n"):
+                dictionary = dictionary[:-1]
+            names = dictionary.splitlines()
             require(names == list(_NAMES), "Неверный словарь CIFAR-10")
             count = self.spec.counts["test"]
             for name in batches:

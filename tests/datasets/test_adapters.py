@@ -26,6 +26,14 @@ def _cifar(path: Path, issue: str = "") -> Cifar10Adapter:
         labels.reverse()
     names = [f"data_batch_{i}.bin" for i in range(1, 6)] + ["test_batch.bin"]
     files = {"batches.meta.txt": "\n".join(labels).encode("ascii")}
+    if issue == "supplier":
+        files["batches.meta.txt"] += b"\n\n"
+    if issue == "blank_inside":
+        files["batches.meta.txt"] = files["batches.meta.txt"].replace(b"bird\n", b"bird\n\n")
+    if issue == "extra_blank":
+        files["batches.meta.txt"] += b"\n\n\n"
+    if issue == "extra_class":
+        files["batches.meta.txt"] += b"\nother\n\n"
     for part, name in enumerate(names):
         files[name] = b"".join(
             bytes([i]) + bytes([part]) * 1024 + bytes([i]) * 1024 + bytes([101]) * 1024
@@ -52,9 +60,10 @@ def _cifar(path: Path, issue: str = "") -> Cifar10Adapter:
     return adapter
 
 
-def test_cifar10(tmp_path: Path) -> None:
+@pytest.mark.parametrize("layout", ["", "supplier"])
+def test_cifar10(tmp_path: Path, layout: str) -> None:
     source = tmp_path / "binary.tar.gz"
-    adapter = _cifar(source)
+    adapter = _cifar(source, layout)
     path = prepare_dataset(adapter, source, tmp_path)
     assert validate_dataset(path)["counts"] == {"train": 50, "test": 10}
     assert not (path / "images/val.npy").exists()
@@ -68,7 +77,18 @@ def test_cifar10(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "issue", ["dictionary", "truncated", "label", "missing", "traversal", "link"]
+    "issue",
+    [
+        "dictionary",
+        "truncated",
+        "label",
+        "missing",
+        "traversal",
+        "link",
+        "blank_inside",
+        "extra_blank",
+        "extra_class",
+    ],
 )
 def test_bad_cifar(tmp_path: Path, issue: str) -> None:
     path = tmp_path / "bad.tar.gz"
