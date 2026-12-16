@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "cifar10": {
+      "version": "binary-c32a1d4ab5d03f1284b67883e8d87530",
+      "filename": "cifar-10-binary.tar.gz",
+      "url": "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz",
+      "md5_source": "https://www.cs.toronto.edu/~kriz/cifar.html",
+      "md5": "c32a1d4ab5d03f1284b67883e8d87530",
+      "license": "Условия распространения требуют уточнения"
+    },
+    "eurosat_rgb": {
+      "version": "10.5281/zenodo.7711810",
+      "filename": "EuroSAT_RGB.zip",
+      "url": "https://zenodo.org/records/7711810/files/EuroSAT_RGB.zip",
+      "md5_source": "https://zenodo.org/records/7711810",
+      "md5": "f46e308c4d50d4bf32fedad2d3d62f3b",
+      "license": "MIT, Copernicus Sentinel Data Terms and Conditions"
+    },
+    "bloodmnist_224": {
+      "version": "10.5281/zenodo.10519652",
+      "filename": "bloodmnist_224.npz",
+      "url": "https://zenodo.org/records/10519652/files/bloodmnist_224.npz?download=1",
+      "md5_source": "https://zenodo.org/records/10519652",
+      "md5": "b718ff6835fcbdb22ba9eacccd7b2601",
+      "license": "CC BY 4.0"
+    }
+  },
+  "eurosat_candidate": {
+    "primary": "https://storage.googleapis.com/remote_sensing_representations/",
+    "publication": "https://arxiv.org/abs/1911.06721v1",
+    "mirror": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/",
+    "revision": "1ce6f1bfb56db63fd91b6ecc466ea67f2509774c",
+    "sha256_source": "https://github.com/torchgeo/torchgeo/blob/v0.10.1/torchgeo/datasets/eurosat.py",
+    "mirror_sha256": {
+      "train": "1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695",
+      "val": "b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330",
+      "test": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592"
+    }
+  },
+  "approved_eurosat_method": "torchgeo-published",
+  "torchgeo_normalized_sha256": {
+    "train": "e6714370d8b19d680304909448f55b3c753ebba07e08235e7a14255c65ffd01d",
+    "val": "bbfb31c2900a90f7ed762fe729952a52e4ccad2d40f42909019a2b9bec3556f7",
+    "test": "6ab827c0498bf424e8ff91e0e4abcfcfbed1d522157206d92f8ca60a48c26cfa"
+  },
+  "bloodmnist_exception": {
+    "dataset_id": "bloodmnist_224",
+    "version": "10.5281/zenodo.10519652",
+    "md5": "b718ff6835fcbdb22ba9eacccd7b2601",
+    "local_sha256": "534bfb674fcfcfecf691aaca942ced2181d3affae9528a645ae51d12e9f3e1a1",
+    "prior_validation_sha256": "37f9a7762dbba31bc4c528f6aec76260aafec1a167491f1e20d42e3065cd6e8b",
+    "duplicates_sha256": "8fae45c89fb4097d47c75761b148bfb8019bd056b5e23a29f0779b90a2934fb2",
+    "content_sha256": "7c2079b56fae5474fef05d37753428b6e6d86a8d0a0e7e7cd577a861fd0273ec",
+    "members": [
+      {"key": "train_images", "index": 1018, "sample_id": "69947910ffbb9202d2247f27cc68b666fa4f41f3bedf9adf5f79e97511f578c6", "class_id": 1},
+      {"key": "test_images", "index": 3126, "sample_id": "49cd7e371ce6c91c7bffaf84bad195f2d4981d1abb0e35d7ddda20cc734c9112", "class_id": 6}
+    ],
+    "reason": "После ревью 9eb6ee1 пользователь подтвердил сохранение официального состава и обеих исходных меток этой пары. Правильная медицинская метка неизвестна."
+  },
+  "bloodmnist_sensitivity": {
+    "test_indices": [1323, 2491, 2664, 2966, 3126, 3218],
+    "sample_ids_sha256": "8c657faccc3e7f9c137b71a4fdace8077a98dd2c987d9c23f5cec9d6350f3bc3"
+  },
+  "audit_reviews": {
+    "bloodmnist_224": {
+      "prepared_version": "7266c017c6fb36a9c95bd37298e24b990b70adacfdbc26933468680932a6664a",
+      "audit_sha256": "1015d36af7ecbfb3295c84d962f2503f9ba21ba823815de10439d373a3add8e0",
+      "decision": "retain",
+      "reason": "Сохраняется полный официальный состав BloodMNIST 224. Разобраны 17 групп точных совпадений RGB, включая одну конфликтующую пару с различными официальными метками. Самостоятельная коррекция разметки не производится. BloodMNIST используется только в Zero-Shot экспериментах без обучения на его обучающей выборке. Для оценки влияния установленных совпадений предусмотрен дополнительный анализ чувствительности без шести соответствующих тестовых объектов. Пациентская независимость не подтверждена"
+    }
+  },
+  "prepared": {
+    "cifar10": {
+      "prepared_version": "d835e8e04b0ad598dcf206e7c44f11d4f2dfe38beced728c6730f767f8b55076",
+      "local_sha256": "c4a38c50a1bc5f3a1c5537f2155ab9d68f9f25eb1ed8d9ddda3db29a59bca1dd",
+      "partition": {
+        "method": "official"
+      },
+      "artifacts": {
+        "audit/duplicates.csv": "d3a2a33c8c9525f5a9c47005ebe047a5e84b8e6afd86e11d1703ff2d8d0b0eab",
+        "audit/groups.csv": "671cc39034235d9306be9ceb547863036635451132b93a969925455ac8e4ee6e",
+        "audit/provenance.csv": "6dca36697b894536e2bf55c80a84e1da7eefb584b82e22d982c8ecfe67414397",
+        "audit/validation.json": "214b954cab01ee6d41fe0ff2bb34540726a9ebb6b8ddcff47c727dffca161441",
+        "classes.csv": "01e18ba56b390fc55f0b0ad09a51e255c8d2bb55ef5fd0191c89cc1c3c761513",
+        "images/test.npy": "5a08c14533ce6589f2b6be216314eb3d1824b210489f0f45938951d08b8b8e28",
+        "images/train.npy": "7756e897aec888756f2f0a06f74d563737d3787efc8585ae2304fe7b1188a402",
+        "references/test.csv": "2152e079b74a5e497c68094cb68c63e13e8f2208dfab1d67e25e14381e65133c",
+        "references/train.csv": "1424eef244f5baad2012de3c5fa75aeaafe90637714b0a8757ae0fef76d399f3",
+        "splits/test.csv": "956b261b63be85d863fd82be95da2504071fd52e5ac43dcd5299e9b907090b4b",
+        "splits/train.csv": "465d85d7e890e33f768be60e3674cfaa9f031c9a2f771fa28869e72de7ca3fd6"
+      }
+    },
+    "eurosat_rgb": {
+      "prepared_version": "67774d77785fb51836e69356497adbf611b94a07be91e922a812030193a4ed28",
+      "local_sha256": "b4f5b234ecb7d7ff9c6cddb046543b4717c53fd6e9815be6c0e80cc614f51b90",
+      "partition": {
+        "files": {
+          "test": {
+            "normalized_local_sha256": "6ab827c0498bf424e8ff91e0e4abcfcfbed1d522157206d92f8ca60a48c26cfa",
+            "torchgeo_local_sha256": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592",
+            "torchgeo_url": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/1ce6f1bfb56db63fd91b6ecc466ea67f2509774c/eurosat-test.txt"
+          },
+          "train": {
+            "normalized_local_sha256": "e6714370d8b19d680304909448f55b3c753ebba07e08235e7a14255c65ffd01d",
+            "torchgeo_local_sha256": "1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695",
+            "torchgeo_url": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/1ce6f1bfb56db63fd91b6ecc466ea67f2509774c/eurosat-train.txt"
+          },
+          "val": {
+            "normalized_local_sha256": "bbfb31c2900a90f7ed762fe729952a52e4ccad2d40f42909019a2b9bec3556f7",
+            "torchgeo_local_sha256": "b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330",
+            "torchgeo_url": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/1ce6f1bfb56db63fd91b6ecc466ea67f2509774c/eurosat-val.txt"
+          }
+        },
+        "google_verification": {
+          "performed": false,
+          "reason": "HTTP 403"
+        },
+        "method": "torchgeo-published",
+        "pins": {
+          "mirror": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/",
+          "mirror_sha256": {
+            "test": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592",
+            "train": "1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695",
+            "val": "b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330"
+          },
+          "primary": "https://storage.googleapis.com/remote_sensing_representations/",
+          "publication": "https://arxiv.org/abs/1911.06721v1",
+          "revision": "1ce6f1bfb56db63fd91b6ecc466ea67f2509774c",
+          "sha256_source": "https://github.com/torchgeo/torchgeo/blob/v0.10.1/torchgeo/datasets/eurosat.py"
+        },
+        "source": "TorchGeo"
+      },
+      "artifacts": {
+        "audit/duplicates.csv": "d3a2a33c8c9525f5a9c47005ebe047a5e84b8e6afd86e11d1703ff2d8d0b0eab",
+        "audit/groups.csv": "671cc39034235d9306be9ceb547863036635451132b93a969925455ac8e4ee6e",
+        "audit/provenance.csv": "c9517c077b49eb52d61212edc0e8f86cb55842640fc54d67f21cbcaa41b51253",
+        "audit/validation.json": "214b954cab01ee6d41fe0ff2bb34540726a9ebb6b8ddcff47c727dffca161441",
+        "classes.csv": "98f59e006f374c91b94c3e71c99086bb12090aa88975d17ddfdf9aafd07725af",
+        "images/test.npy": "c49b51f1d7704987f057216fdc35ae22da665000cd9fb82afdf0ab86bd2e6ec4",
+        "images/train.npy": "e9e80625ecbd2e3302356dc10e877551ba10a379f13aa6c4f7f02dcc02a339db",
+        "images/val.npy": "9411b51d2b95d0ecdf1b519572c6b951193495180f357e9d0fce1a5c168d52a4",
+        "references/test.csv": "f392d0705695f11de87ee8026c6ef68b8f4ea58d5b2c776e1ccd3aa968661b18",
+        "references/train.csv": "4a639869fcfc9ca5affc6dbde22052509e1b1cb5cd404bee315630f6b9344ca4",
+        "references/val.csv": "27d143dfaae33dfa011663b9dca3f5ce6a130311c5c54484051aac6e7ee40bdd",
+        "splits/test.csv": "0d794159f37d4dad38f0feb58e3a67d406a509f678d3fcfb0875cdf56183364a",
+        "splits/train.csv": "984efab42ad7dbe1606f23d2fec247714e02dfc0859fccc689d3dd36a645ae27",
+        "splits/val.csv": "13a7f18a77745c3c791639b32a9d765cd7e81dbc2a541fd6cb0c3a3d526f8569"
+      }
+    },
+    "bloodmnist_224": {
+      "prepared_version": "7266c017c6fb36a9c95bd37298e24b990b70adacfdbc26933468680932a6664a",
+      "local_sha256": "534bfb674fcfcfecf691aaca942ced2181d3affae9528a645ae51d12e9f3e1a1",
+      "partition": {
+        "method": "official"
+      },
+      "artifacts": {
+        "audit/duplicates.csv": "8fae45c89fb4097d47c75761b148bfb8019bd056b5e23a29f0779b90a2934fb2",
+        "audit/groups.csv": "671cc39034235d9306be9ceb547863036635451132b93a969925455ac8e4ee6e",
+        "audit/provenance.csv": "df0eb43e3f128946169393abc2b81f2aa31acfa7af905d61f40bb1d0fc78eb52",
+        "audit/validation.json": "1015d36af7ecbfb3295c84d962f2503f9ba21ba823815de10439d373a3add8e0",
+        "classes.csv": "edbaf5d5730124a421b030376609d6d398340829c950c0d7f4b6294eb3e46722",
+        "images/test.npy": "89e14033f64f9d7b10dc10ab27ef5c65e9e4cfe4e3d63a5256e45c1444676d62",
+        "images/train.npy": "83902e30b4a79ed54e8eabbf1abea24e3d5ef86bcd3632612ada90e0033303be",
+        "images/val.npy": "cc95e20f8cafa6a4b53a6aeae062c9a162f910bcd9dea9dd3d24e81b5b992f5f",
+        "references/test.csv": "ce656e57db372155ed0a48d8806c7d95cf9eab35e9785cb09c8e82f5133e8bd1",
+        "references/train.csv": "142809ca2a8f802965c52c896fff3ac29d26c4f6d727835826f76bfee6100966",
+        "references/val.csv": "beac828c962112968a60bcc0907fd0897908c43cbdc0aee055e298d0d0b59a31",
+        "splits/test.csv": "027a787d424714fce331ef639b7a7e47722e2de1b34bda47a7fd15e4d2c19e7d",
+        "splits/train.csv": "60103ed666c4e15998ac28c55f57f48a5963c591c84ec65adf59446a5fca14b0",
+        "splits/val.csv": "67473d1a0a155f0f27c93c0508ee522c432a2bc32f1f4879b75cdc1372763222"
+      }
+    }
+  }
+}
