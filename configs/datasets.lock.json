@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "cifar10": {
+      "version": "binary-c32a1d4ab5d03f1284b67883e8d87530",
+      "filename": "cifar-10-binary.tar.gz",
+      "url": "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz",
+      "md5_source": "https://www.cs.toronto.edu/~kriz/cifar.html",
+      "md5": "c32a1d4ab5d03f1284b67883e8d87530",
+      "license": "Условия распространения требуют уточнения"
+    },
+    "eurosat_rgb": {
+      "version": "10.5281/zenodo.7711810",
+      "filename": "EuroSAT_RGB.zip",
+      "url": "https://zenodo.org/records/7711810/files/EuroSAT_RGB.zip",
+      "md5_source": "https://zenodo.org/records/7711810",
+      "md5": "f46e308c4d50d4bf32fedad2d3d62f3b",
+      "license": "MIT, Copernicus Sentinel Data Terms and Conditions"
+    },
+    "bloodmnist_224": {
+      "version": "10.5281/zenodo.10519652",
+      "filename": "bloodmnist_224.npz",
+      "url": "https://zenodo.org/records/10519652/files/bloodmnist_224.npz?download=1",
+      "md5_source": "https://zenodo.org/records/10519652",
+      "md5": "b718ff6835fcbdb22ba9eacccd7b2601",
+      "license": "CC BY 4.0"
+    }
+  },
+  "eurosat_candidate": {
+    "primary": "https://storage.googleapis.com/remote_sensing_representations/",
+    "publication": "https://arxiv.org/abs/1911.06721v1",
+    "mirror": "https://huggingface.co/datasets/torchgeo/eurosat/resolve/",
+    "revision": "1ce6f1bfb56db63fd91b6ecc466ea67f2509774c",
+    "sha256_source": "https://github.com/torchgeo/torchgeo/blob/v0.10.1/torchgeo/datasets/eurosat.py",
+    "mirror_sha256": {
+      "train": "1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695",
+      "val": "b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330",
+      "test": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592"
+    }
+  },
+  "prepared": {}
+}

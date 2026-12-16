@@ -1,0 +1,260 @@
+"""Детерминированное хранение и отдельные операции чтения изображений и эталонов."""
+
+import csv
+import json
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+
+import numpy as np
+
+from .base import ID_SCHEMA, PARTS, DatasetSpec, ImageSample, canonical, fingerprint, require
+from .integrity import diagnostic, file_hash, rgb_hash
+
+SCHEMA = 1
+CLASSES = ("class_id", "source_name", "display_name")
+SAMPLES = ("row_index", "sample_id", "split", "width", "height", "content_sha256")
+REFERENCES = ("sample_id", "class_id")
+PROVENANCE = (
+    "sample_id",
+    "source_key",
+    "source_index",
+    "source_locator",
+    "source_split",
+    "group_id",
+)
+AUDIT_FILES = (
+    "audit/provenance.csv",
+    "audit/groups.csv",
+    "audit/duplicates.csv",
+    "audit/validation.json",
+)
+
+
+def write_json(path: Path, value: object) -> None:
+    path.write_bytes(canonical(value) + b"\n")
+
+
+def write_csv(path: Path, columns: tuple[str, ...], rows: Iterable[tuple]) -> None:
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(columns)
+        writer.writerows(rows)
+
+
+def _rows(path: Path, columns: tuple[str, ...]) -> Iterator[list[str]]:
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        require(next(reader, None) == list(columns), f"Неверные столбцы {path.name}")
+        for row in reader:
+            require(len(row) == len(columns), f"Строка {reader.line_num} в {path.name}")
+            yield row
+
+
+def artifact_names(parts: Iterable[str]) -> set[str]:
+    names = {"classes.csv", *AUDIT_FILES}
+    for part in parts:
+        names.update((f"images/{part}.npy", f"splits/{part}.csv", f"references/{part}.csv"))
+    return names
+
+
+def _manifest(path: Path) -> dict:
+    value = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    require(
+        isinstance(value, dict)
+        and value.get("schema_version") == SCHEMA
+        and value.get("id_schema") == ID_SCHEMA,
+        "Несовместимая версия формата",
+    )
+    version = value.pop("prepared_version")
+    require(
+        version == fingerprint(value) and version == path.name, "Несовместимый prepared_version"
+    )
+    require(
+        (value["dtype"], value["layout"], value["color"]) == ("uint8", "HWC", "RGB"),
+        "Несовместимый формат изображения",
+    )
+    require(
+        set(value["counts"]) <= set(PARTS)
+        and set(value["artifacts"]) == artifact_names(value["counts"]),
+        "Неверный перечень файлов",
+    )
+    return dict(value, prepared_version=version)
+
+
+def _checked(path: Path, manifest: dict, name: str) -> Path:
+    file = path / name
+    require(
+        not file.is_symlink() and file_hash(file) == manifest["artifacts"][name],
+        f"SHA-256 файла {name}",
+    )
+    return file
+
+
+def _images(path: Path, manifest: dict, part: str, *, full: bool) -> Iterator[ImageSample]:
+    require(part in manifest["counts"], f"Неизвестная часть {part}")
+    listing = _checked(path, manifest, f"splits/{part}.csv")
+    name = f"images/{part}.npy"
+    if not full:
+        _checked(path, manifest, name)
+    array = np.load(path / name, mmap_mode="r", allow_pickle=False)
+    height, width, channels = manifest["shape"]
+    require(
+        isinstance(array, np.memmap)
+        and array.dtype == np.uint8
+        and channels == 3
+        and array.shape == (manifest["counts"][part], height, width, channels)
+        and array.flags.c_contiguous,
+        f"Тип или форма {name}",
+    )
+    previous = ""
+    rows = 0
+    for i, (index, sid, split, w, h, digest) in enumerate(_rows(listing, SAMPLES)):
+        require(
+            i < len(array)
+            and (index, split, w, h) == (str(i), part, str(width), str(height))
+            and sid > previous,
+            f"Неверный порядок строк {part} #{i}",
+        )
+        previous = sid
+        rows += 1
+        if full:
+            require(rgb_hash(array[i]) == digest, f"Несовпадение RGB {part} #{i} {sid}")
+        yield ImageSample(sid, array[i])
+    require(rows == len(array), f"Неверное количество строк {part}")
+    if full:
+        _checked(path, manifest, name)
+
+
+def iter_images(path: Path, part: str) -> Iterator[ImageSample]:
+    """Читает только паспорт, список без меток и NPY выбранной части."""
+    with diagnostic(path):
+        manifest = _manifest(path)
+        require(path.parent.name == manifest["dataset_id"], "Версия не опубликована")
+        yield from _images(path, manifest, part, full=False)
+
+
+def load_classes(path: Path) -> tuple[tuple[str, str], ...]:
+    with diagnostic(path):
+        file = _checked(path, _manifest(path), "classes.csv")
+        classes = []
+        for i, (index, source, display) in enumerate(_rows(file, CLASSES)):
+            require(index == str(i), "Нарушен порядок словаря")
+            classes.append((source, display))
+        return tuple(classes)
+
+
+def load_references(path: Path, part: str) -> dict[str, int]:
+    """Тестовые эталоны после подготовки предназначены только для оценки готовых ответов."""
+    with diagnostic(path):
+        manifest = _manifest(path)
+        require(part in manifest["counts"], f"Неизвестная часть {part}")
+        file = _checked(path, manifest, f"references/{part}.csv")
+        result = {}
+        for sid, label in _rows(file, REFERENCES):
+            require(
+                sid not in result and 0 <= int(label) < manifest["num_classes"],
+                f"Ошибка эталона {sid}",
+            )
+            result[sid] = int(label)
+        require(len(result) == manifest["counts"][part], f"Число эталонов {part}")
+        return result
+
+
+def load_provenance(path: Path) -> Iterator[dict[str, str]]:
+    with diagnostic(path):
+        file = _checked(path, _manifest(path), "audit/provenance.csv")
+        for row in _rows(file, PROVENANCE):
+            yield dict(zip(PROVENANCE, row, strict=True))
+
+
+def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
+    """Полная проверка в контуре подготовки, включая каждую строку изображения."""
+    with diagnostic(path):
+        manifest = _manifest(path)
+        classes = load_classes(path)
+        spec = DatasetSpec(
+            manifest["dataset_id"],
+            manifest["source"],
+            tuple(manifest["shape"]),
+            classes,
+            manifest["counts"],
+        )
+        require(len(classes) == manifest["num_classes"], "Число классов")
+        if expected is not None:
+            require(
+                (spec.dataset_id, spec.source, spec.shape, spec.classes, spec.size)
+                == (
+                    expected.dataset_id,
+                    expected.source,
+                    expected.shape,
+                    expected.classes,
+                    expected.size,
+                ),
+                "Несовместимая поставка или словарь",
+            )
+            if manifest["partition"]["method"] != "D03":
+                require(spec.counts == expected.counts, "Размеры частей не совпадают")
+        membership = {}
+        for part in spec.counts:
+            ids = [sample.sample_id for sample in _images(path, manifest, part, full=True)]
+            refs = load_references(path, part)
+            require(ids == list(refs), f"Идентификаторы эталонов {part}")
+            require(membership.keys().isdisjoint(ids), f"Пересечение частей {part}")
+            membership.update(dict.fromkeys(ids, part))
+            counts = Counter(refs.values())
+            require(
+                [counts[i] for i in range(len(classes))] == manifest["class_counts"][part]
+                and len(counts) == len(classes),
+                f"Распределение классов {part}",
+            )
+        for row in load_provenance(path):
+            sid = row["sample_id"]
+            require(
+                sid == spec.sample_id((row["source_key"], int(row["source_index"])))
+                and sid in membership,
+                f"Происхождение {sid}",
+            )
+            part = membership.pop(sid)
+            original = part if manifest["partition"]["method"] == "official" else ""
+            require(row["source_split"] == original, f"Изменена официальная часть {sid}")
+        require(not membership, "Нет сведений о происхождении")
+        for name in AUDIT_FILES:
+            if name != "audit/provenance.csv":
+                _checked(path, manifest, name)
+        require(
+            json.loads((path / "audit/validation.json").read_bytes()) == manifest["audit"]
+            and manifest["audit"]["conflicting_sets"] == 0,
+            "Неверный результат аудита",
+        )
+        return manifest
+
+
+def build_lock(pins: dict, paths: Iterable[Path]) -> dict:
+    """Создаёт кандидата для ревью в памяти. Запись в Git не выполняется."""
+    prepared = {}
+    for path in paths:
+        manifest = validate_dataset(path)
+        key = manifest["dataset_id"]
+        require(
+            key not in prepared and pins["sources"].get(key) == manifest["source"],
+            f"Неверный источник {key}",
+        )
+        if manifest["partition"]["method"] == "google-research":
+            require(
+                pins["eurosat_candidate"] == manifest["partition"]["pins"], "Несовместимые списки"
+            )
+        prepared[key] = {
+            field: manifest[field]
+            for field in ("prepared_version", "local_sha256", "partition", "artifacts")
+        }
+    require(prepared.keys() == pins["sources"].keys(), "Неполный комплект lock-файла")
+    return dict(pins, prepared=prepared)
+
+
+def verify_lock(lock: dict, paths: Iterable[Path]) -> None:
+    require(
+        lock.get("schema_version") == 1 and bool(lock.get("prepared")),
+        "Пустой или несовместимый lock-файл",
+    )
+    require(build_lock(lock, paths) == lock, "Несовпадение с datasets.lock.json")

@@ -1,0 +1,120 @@
+"""Проверка двух источников списков EuroSAT и явный резерв D03."""
+
+import hashlib
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from .base import PARTS, DatasetSpec, fingerprint, read_lock, require
+
+
+@dataclass(frozen=True)
+class PublishedLists:
+    google: Path
+    torchgeo: Path
+
+
+@dataclass(frozen=True)
+class Partition:
+    by_id: dict[str, str]
+    metadata: dict
+
+
+def _names(data: bytes, source: Path) -> set[str]:
+    lines = data.decode("utf-8-sig").replace("\r\n", "\n").split("\n")
+    names = [line.strip(" \t") for line in lines if line.strip(" \t")]
+    require(
+        all(re.fullmatch(r"[A-Za-z]+_[0-9]+\.jpg", n) for n in names), f"Неверное имя в {source}"
+    )
+    require(len(names) == len(set(names)), f"Повтор имени в {source}")
+    return set(names)
+
+
+def published_split(
+    locators: dict[str, str], counts: dict[str, int], lists: PublishedLists
+) -> Partition:
+    pins = read_lock()["eurosat_candidate"]
+    index = {PurePosixPath(path).name: sid for sid, path in locators.items()}
+    require(len(index) == len(locators), "Неоднозначные имена EuroSAT")
+    by_id = {}
+    sources = {}
+    for part in PARTS:
+        name = f"eurosat-{part}.txt"
+        primary = lists.google / name
+        mirror = lists.torchgeo / name
+        require(not primary.samefile(mirror), f"Нужны два отдельных источника {name}")
+        require(
+            max(primary.stat().st_size, mirror.stat().st_size) <= 2_000_000, f"Размер списка {name}"
+        )
+        raw = primary.read_bytes()
+        copy = mirror.read_bytes()
+        digest = hashlib.sha256(copy).hexdigest()
+        require(digest == pins["mirror_sha256"][part], f"SHA-256 копии TorchGeo {name}")
+        names = _names(raw, primary)
+        require(names == _names(copy, mirror), f"Расхождение Google и TorchGeo {name}")
+        require(len(names) == counts[part], f"Размер части {part}")
+        for filename in sorted(names):
+            require(filename in index, f"Отсутствует {filename}")
+            sid = index[filename]
+            require(sid not in by_id, f"Пересечение частей {filename}")
+            by_id[sid] = part
+        sources[part] = {
+            "google_url": pins["primary"] + name,
+            "torchgeo_url": pins["mirror"] + pins["revision"] + "/" + name,
+            "google_local_sha256": hashlib.sha256(raw).hexdigest(),
+            "torchgeo_local_sha256": digest,
+            "normalized_local_sha256": fingerprint(sorted(names)),
+        }
+    require(by_id.keys() == locators.keys(), "Неполное покрытие EuroSAT")
+    return Partition(by_id, {"method": "google-research", "pins": pins, "files": sources})
+
+
+def stratified_split(labels: dict[str, int]) -> Partition:
+    import sklearn
+    from sklearn.model_selection import train_test_split
+
+    ids = sorted(labels)
+    train, rest = train_test_split(
+        ids, test_size=0.30, random_state=42, stratify=[labels[i] for i in ids]
+    )
+    val, test = train_test_split(
+        rest, test_size=0.5, random_state=42, stratify=[labels[i] for i in rest]
+    )
+    assignments = {
+        i: part for part, items in zip(PARTS, (train, val, test), strict=True) for i in items
+    }
+    return Partition(
+        dict(sorted(assignments.items())),
+        {
+            "method": "D03",
+            "random_state": [42, 42],
+            "test_size": [0.30, 0.5],
+            "sklearn": sklearn.__version__,
+            "input_order_sha256": fingerprint(ids),
+        },
+    )
+
+
+def check_partition(
+    spec: DatasetSpec, labels: dict[str, int], partition: Partition
+) -> dict[str, int]:
+    require(
+        labels.keys() == partition.by_id.keys() and len(labels) == spec.size,
+        "Неполное покрытие выборок",
+    )
+    counts = spec.counts
+    if partition.metadata["method"] == "D03":
+        require(spec.dataset_id == "eurosat_rgb" and spec.size % 20 == 0, "Размер EuroSAT для D03")
+        counts = {
+            "train": spec.size * 14 // 20,
+            "val": spec.size * 3 // 20,
+            "test": spec.size * 3 // 20,
+        }
+    require(Counter(partition.by_id.values()) == counts, "Неверная численность частей")
+    for part in counts:
+        frequencies = Counter(labels[i] for i, p in partition.by_id.items() if p == part)
+        require(set(frequencies) == set(range(len(spec.classes))), f"Неполный словарь в {part}")
+        if spec.dataset_id == "cifar10":
+            require(len(set(frequencies.values())) == 1, f"Дисбаланс CIFAR-10 в {part}")
+    return counts
