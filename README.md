@@ -9,10 +9,15 @@
 Создайте локальную `.venv` и установите зависимости по [инструкции для Windows](docs/environment.md). Из корня репозитория в PowerShell выполните
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 .\.venv\Scripts\python.exe -m pip check
+if ($LASTEXITCODE -ne 0) { throw 'Не пройдена проверка зависимостей pip check' }
 .\.venv\Scripts\python.exe scripts/check_environment.py --device cuda
+if ($LASTEXITCODE -ne 0) { throw 'Не пройдена диагностика CUDA' }
 .\.venv\Scripts\python.exe -m pytest
+if ($LASTEXITCODE -ne 0) { throw 'Pytest завершился с ошибкой' }
 .\.venv\Scripts\python.exe -m ruff check scripts tests
+if ($LASTEXITCODE -ne 0) { throw 'Ruff обнаружил ошибки при проверке кода' }
 ```
 
 Для проверки только процессора используйте `--device cpu`. Диагностика не требует весов и датасетов.

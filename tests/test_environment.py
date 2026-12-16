@@ -21,6 +21,7 @@ def test_imports() -> None:
 
 
 def test_installed_versions() -> None:
+    assert version("pip") == "26.3.1"
     root = Path(__file__).resolve().parents[1]
     lock = (root / "requirements.lock").read_text(encoding="utf-8").splitlines()
     for line in lock:

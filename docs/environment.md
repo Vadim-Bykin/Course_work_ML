@@ -57,19 +57,26 @@
 
 В PowerShell откройте корень клона с файлами Э1.1. Для повторения используйте ту же ревизию проекта, что и на ноутбуке. В исходном `e2c497d` этих файлов ещё нет. Для загрузки нужны GitHub, PyPI и сервер колёс PyTorch. Потребуется место под архивы, кэш pip и распакованные файлы. Только колесо torch занимает примерно 2,75 ГБ.
 
+Выполняйте каждый блок целиком. При ошибке остановитесь и устраните её перед следующим шагом. Для уже настроенной среды пропустите создание окружения и установку пакетов. Выполните проверку версии pip, `pip check` и шаг 3.
+
 ```powershell
+$ErrorActionPreference = 'Stop'
 git status --short --branch
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось проверить состояние Git' }
 git rev-parse --short HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить коммит HEAD' }
 Get-CimInstance Win32_Processor | Select-Object Name
 Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
 Get-PSDrive -PSProvider FileSystem
 nvidia-smi
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка nvidia-smi. Проверьте драйвер NVIDIA' }
 nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось получить характеристики GPU' }
 ```
 
 ### 1. Создать локальное окружение
 
-Для точного повтора в новом клоне используйте этот блок. Архив закреплён по [релизу Astral от 15 декабря](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215). SHA-256 сверяется до распаковки. Не копируйте готовую `.venv` между машинами. При смене пути создайте её заново. Каталог `.python` с базовым интерпретатором нужен для работы этой `.venv`.
+Для точного повтора на обеих машинах используйте в новом клоне [релиз Astral от 15 декабря](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215). SHA-256 всего архива проверяется до распаковки. В архив входит колесо `pip-26.3.1-py3-none-any.whl`. При создании `.venv` модуль `venv` использует его через `ensurepip`. Отдельная загрузка pip не нужна. Не копируйте готовую `.venv` между машинами. Каталог `.python` с базовым интерпретатором нужен для работы этой `.venv`.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -78,24 +85,49 @@ $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/2
 Invoke-WebRequest -Uri $url -OutFile .python/cpython.tar.gz
 if ((Get-FileHash .python/cpython.tar.gz -Algorithm SHA256).Hash -ne 'b5bd28026facbca690b9bd546d98e638a1fa9351298de0896f0d31073c4e7a81') { throw 'SHA-256 не совпадает' }
 tar.exe -xzf .python/cpython.tar.gz -C .python
-if ($LASTEXITCODE) { throw 'Ошибка распаковки' }
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка распаковки CPython' }
 .\.python\python\python.exe -I -m venv .venv
-if ($LASTEXITCODE) { throw 'Ошибка создания .venv' }
-.\.venv\Scripts\python.exe -I -V
-.\.venv\Scripts\python.exe -I -m pip --version
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка создания .venv из переносимого CPython' }
 ```
 
-Если на ПК уже доступен тот же CPython 3.12.16 x64 через Python Launcher, вместо блока загрузки можно проверить `py -3.12 -VV` и выполнить `py -3.12 -m venv .venv`. Для уже подготовленного клона переходите сразу к проверкам. Активация окружений и изменение политики PowerShell не требуются.
+Если через Python Launcher уже доступен CPython 3.12.16 x64, вместо блока выше можно выполнить следующий. При несовпадении версии встроенного pip используйте архив Astral.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$bundledPip = py -3.12 -I -m ensurepip --version
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось проверить встроенный pip через Python Launcher' }
+if ($bundledPip -ne 'pip 26.3.1') { throw "Обнаружен $bundledPip. Используйте архив Astral" }
+py -3.12 -I -m venv .venv
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка создания .venv через Python Launcher' }
+```
+
+Для обоих способов проверьте фактическую версию pip в `.venv` до установки зависимостей. Активация окружения не требуется.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$pipVersion = & .\.venv\Scripts\python.exe -I -c "import pip; print(pip.__version__)"
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить версию pip в .venv' }
+if ($pipVersion -ne '26.3.1') { throw "В .venv найден pip $pipVersion. Требуется 26.3.1 из архива Astral" }
+Write-Output "Версия pip в .venv подтверждена — $pipVersion"
+```
 
 ### 2. Установить CUDA-сборки и остальные библиотеки
 
 Одна команда устанавливает [полный список](../requirements.lock) с [проверкой хешей pip](https://pip.pypa.io/en/stable/topics/secure-installs/). В него включены [два колеса CUDA](../requirements-torch.txt) из официальных индексов [torch](https://download.pytorch.org/whl/cu128/torch/) и [torchvision](https://download.pytorch.org/whl/cu128/torchvision/), а также 88 пакетов PyPI. [Список прямых зависимостей PyPI](../requirements.in) служит для пересмотра версий. Установка только из него не воспроизводит CUDA-сборку.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $python = '.\.venv\Scripts\python.exe'
 & $python -I -m pip --isolated --require-virtualenv --disable-pip-version-check --cache-dir .cache/pip install --only-binary=:all: --timeout 120 --index-url https://pypi.org/simple --require-hashes -r requirements.lock
-if ($LASTEXITCODE) { throw 'Ошибка установки зависимостей' }
-& $python -m pip check
+if ($LASTEXITCODE -ne 0) { throw 'Ошибка установки зависимостей из requirements.lock' }
+```
+
+Проверьте совместимость установленных пакетов.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+.\.venv\Scripts\python.exe -I -m pip check
+if ($LASTEXITCODE -ne 0) { throw 'Проверка pip check не пройдена. См. сообщения выше' }
 ```
 
 Ожидается `No broken requirements found.` Для проверки плана чистой установки без изменения пакетов можно добавить к команде установки `--dry-run --ignore-installed`. При подготовке списка на ноутбуке сначала установлены два CUDA-колеса, затем остальные пакеты с учётом зависимостей этой пары. Версии и SHA-256 взяты из отчётов pip. Повторное разрешение по полному списку с игнорированием установленных пакетов совпало по всем 90 позициям. Установка в чистом клоне на ПК ещё предстоит.
@@ -103,15 +135,21 @@ if ($LASTEXITCODE) { throw 'Ошибка установки зависимост
 ### 3. Проверить CPU, CUDA и тесты
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 $python = '.\.venv\Scripts\python.exe'
 & $python scripts/check_environment.py --device cuda --batch-size 32
-if ($LASTEXITCODE) { throw 'CUDA не прошла проверку' }
+if ($LASTEXITCODE -ne 0) { throw 'Не пройдена диагностика CUDA' }
 & $python scripts/check_environment.py --device cpu --batch-size 1
+if ($LASTEXITCODE -ne 0) { throw 'Не пройдена диагностика CPU' }
 & $python scripts/check_environment.py --device auto
+if ($LASTEXITCODE -ne 0) { throw 'Не пройдена диагностика в режиме auto' }
 & $python -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw 'Pytest завершился с ошибкой' }
 & $python -m ruff check scripts tests
+if ($LASTEXITCODE -ne 0) { throw 'Ruff обнаружил ошибки при проверке кода' }
 & $python -m ruff format --check scripts tests
+if ($LASTEXITCODE -ne 0) { throw 'Ruff не подтвердил форматирование кода' }
 ```
 
 [Диагностика](../scripts/check_environment.py) проверяет CPU во всех режимах. В режиме `cuda` она дополнительно проверяет каждое видимое устройство и возвращает ошибку при отсутствии CUDA. Режим `auto` сообщает о выборе CPU при отсутствии видимого GPU. При сбое самой операции на GPU диагностика завершается с ошибкой. Режим `cpu` выводит сведения о CUDA без матричной операции на GPU. Параметр `--batch-size` принимает положительное целое, по умолчанию 32. Здесь он задаёт количество тестовых матриц.
