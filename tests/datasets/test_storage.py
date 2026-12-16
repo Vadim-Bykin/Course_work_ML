@@ -218,6 +218,24 @@ def test_audit(synthetic, tmp_path: Path, mode: str) -> None:
                 operation(invalid, [path], expected=expected)
 
 
+@pytest.mark.parametrize("mode,name", [("duplicate", "duplicates.csv"), ("overlap", "groups.csv")])
+def test_missing_audit_row_with_updated_hash(
+    synthetic, tmp_path: Path, mode: str, name: str
+) -> None:
+    adapter, source = synthetic
+    adapter.mode = mode
+    path = prepare_dataset(adapter, source, tmp_path)
+    manifest = validate_dataset(path)
+    target = path / "audit" / name
+    target.write_bytes(b"".join(target.read_bytes().splitlines(keepends=True)[:-1]))
+    manifest["artifacts"]["audit/" + name] = file_hash(target)
+    manifest.pop("prepared_version")
+    version = fingerprint(manifest)
+    write_json(path / "manifest.json", dict(manifest, prepared_version=version))
+    with pytest.raises(DatasetError, match="Строки"):
+        validate_dataset(path.rename(path.parent / version))
+
+
 def test_review_cannot_override_conflicting_pixels(synthetic, tmp_path: Path) -> None:
     adapter, source = synthetic
     adapter.mode = "duplicate"

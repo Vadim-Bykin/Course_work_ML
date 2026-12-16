@@ -69,10 +69,16 @@ def _archive(path: Path, issue: str = "") -> EuroSatAdapter:
 
 
 def _lists(
-    root: Path, adapter: EuroSatAdapter, monkeypatch: pytest.MonkeyPatch, issue: str = ""
+    root: Path,
+    adapter: EuroSatAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+    issue: str = "",
+    *,
+    standalone: bool = False,
 ) -> PublishedLists:
-    lists = PublishedLists(root / "google", root / "torchgeo")
-    lists.google.mkdir()
+    lists = PublishedLists(None if standalone else root / "google", root / "torchgeo")
+    if lists.google is not None:
+        lists.google.mkdir()
     lists.torchgeo.mkdir()
     pins = read_lock()
     for part, start, end in (("train", 0, 6), ("val", 6, 8), ("test", 8, 10)):
@@ -90,6 +96,9 @@ def _lists(
         data = "\n".join(names).encode()
         (lists.torchgeo / name).write_bytes(data)
         pins["eurosat_candidate"]["mirror_sha256"][part] = hashlib.sha256(data).hexdigest()
+        pins["torchgeo_normalized_sha256"][part] = fingerprint(sorted(names))
+        if lists.google is None:
+            continue
         if issue == "mismatch":
             names[0] = "Changed_0.jpg"
         (lists.google / name).write_bytes(
@@ -99,6 +108,55 @@ def _lists(
         (lists.torchgeo / "eurosat-test.txt").write_bytes(b"bad")
     monkeypatch.setattr(splits, "read_lock", lambda: pins)
     return lists
+
+
+def test_torchgeo_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "rgb.zip"
+    adapter = _archive(source)
+    lists = _lists(tmp_path, adapter, monkeypatch, standalone=True)
+    path = prepare_dataset(adapter, source, tmp_path, lists=lists)
+    manifest = validate_dataset(path, adapter.spec)
+    partition = manifest["partition"]
+    assert partition["source"] == "TorchGeo" and partition["method"] == "torchgeo-published"
+    assert partition["google_verification"] == {"performed": False, "reason": "HTTP 403"}
+    assert not (tmp_path / "google").exists()
+    for part, file in partition["files"].items():
+        assert not any(key.startswith("google") for key in file)
+        assert file["torchgeo_local_sha256"] == partition["pins"]["mirror_sha256"][part]
+        assert partition["pins"]["revision"] in file["torchgeo_url"]
+    expected = {"eurosat_rgb": adapter.spec}
+    pins = dict(splits.read_lock(), sources={"eurosat_rgb": adapter.spec.source})
+    lock = build_lock(pins, [path], expected=expected)
+    verify_lock(lock, [path], expected=expected)
+    for operation in (build_lock, verify_lock):
+        with pytest.raises(DatasetError, match="состав списков TorchGeo"):
+            operation(dict(lock, torchgeo_normalized_sha256={}), [path], expected=expected)
+        with pytest.raises(DatasetError, match="не согласован"):
+            operation(
+                dict(lock, approved_eurosat_method="google-research"), [path], expected=expected
+            )
+    partition["google_verification"]["performed"] = True
+    manifest.pop("prepared_version")
+    version = fingerprint(manifest)
+    write_json(path / "manifest.json", dict(manifest, prepared_version=version))
+    with pytest.raises(DatasetError, match="паспорт TorchGeo"):
+        validate_dataset(path.rename(path.parent / version), adapter.spec)
+
+
+@pytest.mark.parametrize(
+    "issue", ["unknown", "overlap", "repeat", "missing", "checksum", "unapproved", "normalized"]
+)
+def test_torchgeo_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, issue: str) -> None:
+    source = tmp_path / "rgb.zip"
+    adapter = _archive(source)
+    lists = _lists(tmp_path, adapter, monkeypatch, issue, standalone=True)
+    if issue == "unapproved":
+        splits.read_lock().pop("approved_eurosat_method")
+    if issue == "normalized":
+        splits.read_lock()["torchgeo_normalized_sha256"]["train"] = "0" * 64
+    with pytest.raises(DatasetError):
+        prepare_dataset(adapter, source, tmp_path, lists=lists)
+    assert not (tmp_path / "prepared").exists()
 
 
 def test_published_and_d03(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

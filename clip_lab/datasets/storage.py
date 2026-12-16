@@ -8,12 +8,12 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 
+from . import audit, splits
 from .base import ID_SCHEMA, PARTS, DatasetSpec, ImageSample, canonical, fingerprint, require
 from .bloodmnist import BloodMnistAdapter
 from .cifar10 import Cifar10Adapter
 from .eurosat import EuroSatAdapter
 from .integrity import diagnostic, file_hash, rgb_hash
-from .splits import split_counts, stratified_split
 
 SCHEMA = 1
 CLASSES = ("class_id", "source_name", "display_name")
@@ -175,33 +175,19 @@ def load_provenance(path: Path) -> Iterator[dict[str, str]]:
             yield dict(zip(PROVENANCE, row, strict=True))
 
 
-def _check_audit(
-    report: dict, digests: dict[str, str], labels: dict[str, int], overlaps: set[str]
-) -> None:
-    # Даже согласованное решение не отменяет проверку самих пикселей и меток.
-    by_digest = {}
-    duplicates = set()
-    for sid, digest in digests.items():
-        if digest in by_digest:
-            require(by_digest[digest] == labels[sid], f"Конфликт меток одинаковых RGB {sid}")
-            duplicates.add(digest)
-        by_digest[digest] = labels[sid]
+def _check_details(path: Path, columns: tuple[str, ...], expected: list[tuple]) -> None:
     require(
-        report["conflicting_sets"] == 0
-        and report["exact_duplicate_sets"] == len(duplicates)
-        and report["groups_in_multiple_splits"] == len(overlaps)
-        and report["review_required"] is bool(duplicates or overlaps),
-        "Результат аудита расходится с данными",
+        list(_rows(path, columns)) == [list(map(str, row)) for row in expected],
+        f"Строки {path.name} расходятся с данными",
     )
 
 
 def _check_provenance(
     path: Path, spec: DatasetSpec, partition: dict, membership: dict[str, str]
-) -> set[str]:
-    """Сверяет исходные записи с частями и возвращает группы из нескольких частей."""
+) -> dict[str, str]:
+    """Сверяет исходные записи с частями и возвращает известные группы объектов."""
     method = partition["method"]
     groups = {}
-    overlaps = set()
     names = {part: [] for part in spec.counts}
     for row in load_provenance(path):
         sid = row["sample_id"]
@@ -214,20 +200,35 @@ def _check_provenance(
         original = part if method == "official" else ""
         require(row["source_split"] == original, f"Изменена официальная часть {sid}")
         group = row["group_id"]
-        if group and groups.setdefault(group, part) != part:
-            overlaps.add(group)
-        if method == "google-research":
+        if group:
+            groups[sid] = group
+        if method in ("google-research", "torchgeo-published"):
             names[part].append(PurePosixPath(row["source_locator"]).name)
     require(not membership, "Нет сведений о происхождении")
-    if method == "google-research":
+    if method == "torchgeo-published":
+        require(
+            partition == splits.torchgeo_metadata(splits.read_lock()),
+            "Несовместимый паспорт TorchGeo",
+        )
+    if method in ("google-research", "torchgeo-published"):
+        require(
+            len({n.casefold() for part in names.values() for n in part}) == spec.size,
+            "Неоднозначные имена EuroSAT",
+        )
         for part in PARTS:
             source = partition["files"][part]
+            if method == "google-research":
+                require(
+                    source.get("google_url") == partition["pins"]["primary"] + f"eurosat-{part}.txt"
+                    and len(source.get("google_local_sha256", "")) == 64,
+                    f"Отсутствуют сведения о первичном списке Google Research {part}",
+                )
             require(
                 source["normalized_local_sha256"] == fingerprint(sorted(names[part]))
                 and source["torchgeo_local_sha256"] == partition["pins"]["mirror_sha256"][part],
                 f"Несовместимый список Google Research или TorchGeo {part}",
             )
-    return overlaps
+    return groups
 
 
 def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
@@ -251,7 +252,8 @@ def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
             require(spec.classes == expected.classes, "Несовместимая поставка — словарь классов")
             require(spec.size == expected.size, "Неверное количество объектов")
         require(
-            spec.counts == split_counts(expected or spec, method), "Размеры частей не совпадают"
+            spec.counts == splits.split_counts(expected or spec, method),
+            "Размеры частей не совпадают",
         )
         membership = {}
         labels = {}
@@ -270,12 +272,12 @@ def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
                 f"Распределение классов {part}",
             )
         if method == "D03":
-            replay = stratified_split(labels)
+            replay = splits.stratified_split(labels)
             require(
                 replay.metadata == manifest["partition"] and replay.by_id == membership,
                 "Параметры или состав разбиения D03 не совпадают",
             )
-        overlaps = _check_provenance(path, spec, manifest["partition"], membership)
+        groups = _check_provenance(path, spec, manifest["partition"], membership.copy())
         for name in AUDIT_FILES:
             if name != "audit/provenance.csv":
                 _checked(path, manifest, name)
@@ -283,7 +285,16 @@ def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
             json.loads((path / "audit/validation.json").read_bytes()) == manifest["audit"],
             "Неверный результат аудита",
         )
-        _check_audit(manifest["audit"], digests, labels, overlaps)
+        result = audit.inspect_records(digests, labels, membership, groups)
+        report = audit.checked_report(
+            spec, manifest["local_sha256"], result, manifest["artifacts"]["audit/duplicates.csv"]
+        )
+        require(
+            canonical(report) == canonical(manifest["audit"]),
+            "Результат аудита расходится с данными",
+        )
+        _check_details(path / "audit/duplicates.csv", audit.DUPLICATES, result.duplicates)
+        _check_details(path / "audit/groups.csv", audit.GROUPS, result.groups)
         return manifest
 
 
@@ -340,6 +351,20 @@ def build_lock(
             pins["sources"][key] == spec.source,
             f"Неверный источник {key}",
         )
+        if key == "bloodmnist_224":
+            report = manifest["audit"]
+            require(
+                canonical(pins.get("bloodmnist_exception"))
+                == canonical(report.get("conflict_exception")),
+                "Несовместимое исключение BloodMNIST",
+            )
+            if "sensitivity" in report:
+                plan = report["sensitivity"]
+                require(
+                    pins.get("bloodmnist_sensitivity")
+                    == {k: plan[k] for k in ("test_indices", "sample_ids_sha256")},
+                    "Несовместимый список исключений BloodMNIST",
+                )
         _check_review(manifest, reviews)
         method = manifest["partition"]["method"]
         if key == "eurosat_rgb":
@@ -347,10 +372,17 @@ def build_lock(
                 method == pins.get("approved_eurosat_method"),
                 "Метод разбиения EuroSAT не согласован или не совпадает с выбранным",
             )
-        if method == "google-research":
+        if method in ("google-research", "torchgeo-published"):
             require(
                 pins.get("eurosat_candidate") == manifest["partition"]["pins"],
                 "Несовместимые списки",
+            )
+        if method == "torchgeo-published":
+            files = manifest["partition"]["files"]
+            require(
+                pins.get("torchgeo_normalized_sha256")
+                == {part: files[part]["normalized_local_sha256"] for part in PARTS},
+                "Несовместимый состав списков TorchGeo",
             )
         prepared[key] = {
             field: manifest[field]

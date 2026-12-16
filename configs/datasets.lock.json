@@ -38,5 +38,29 @@
       "test": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592"
     }
   },
+  "approved_eurosat_method": "torchgeo-published",
+  "torchgeo_normalized_sha256": {
+    "train": "e6714370d8b19d680304909448f55b3c753ebba07e08235e7a14255c65ffd01d",
+    "val": "bbfb31c2900a90f7ed762fe729952a52e4ccad2d40f42909019a2b9bec3556f7",
+    "test": "6ab827c0498bf424e8ff91e0e4abcfcfbed1d522157206d92f8ca60a48c26cfa"
+  },
+  "bloodmnist_exception": {
+    "dataset_id": "bloodmnist_224",
+    "version": "10.5281/zenodo.10519652",
+    "md5": "b718ff6835fcbdb22ba9eacccd7b2601",
+    "local_sha256": "534bfb674fcfcfecf691aaca942ced2181d3affae9528a645ae51d12e9f3e1a1",
+    "prior_validation_sha256": "37f9a7762dbba31bc4c528f6aec76260aafec1a167491f1e20d42e3065cd6e8b",
+    "duplicates_sha256": "8fae45c89fb4097d47c75761b148bfb8019bd056b5e23a29f0779b90a2934fb2",
+    "content_sha256": "7c2079b56fae5474fef05d37753428b6e6d86a8d0a0e7e7cd577a861fd0273ec",
+    "members": [
+      {"key": "train_images", "index": 1018, "sample_id": "69947910ffbb9202d2247f27cc68b666fa4f41f3bedf9adf5f79e97511f578c6", "class_id": 1},
+      {"key": "test_images", "index": 3126, "sample_id": "49cd7e371ce6c91c7bffaf84bad195f2d4981d1abb0e35d7ddda20cc734c9112", "class_id": 6}
+    ],
+    "reason": "После ревью 9eb6ee1 пользователь подтвердил сохранение официального состава и обеих исходных меток этой пары. Правильная медицинская метка неизвестна."
+  },
+  "bloodmnist_sensitivity": {
+    "test_indices": [1323, 2491, 2664, 2966, 3126, 3218],
+    "sample_ids_sha256": "8c657faccc3e7f9c137b71a4fdace8077a98dd2c987d9c23f5cec9d6350f3bc3"
+  },
   "prepared": {}
 }

@@ -1,4 +1,4 @@
-"""Проверка двух источников списков EuroSAT и явный резерв D03."""
+"""Закреплённые списки TorchGeo, сверка двух источников и явный резерв D03."""
 
 import hashlib
 import re
@@ -11,7 +11,7 @@ from .base import PARTS, DatasetSpec, fingerprint, read_lock, require
 
 @dataclass(frozen=True)
 class PublishedLists:
-    google: Path
+    google: Path | None
     torchgeo: Path
 
 
@@ -31,28 +31,53 @@ def _names(data: bytes, source: Path) -> set[str]:
     return set(names)
 
 
+def torchgeo_metadata(lock: dict) -> dict:
+    """Независимый эталон для сверки паспорта без доступа к исходным файлам."""
+    require(
+        lock.get("approved_eurosat_method") == "torchgeo-published",
+        "Метод разбиения TorchGeo не согласован",
+    )
+    pins = lock["eurosat_candidate"]
+    return {
+        "method": "torchgeo-published",
+        "source": "TorchGeo",
+        "google_verification": {"performed": False, "reason": "HTTP 403"},
+        "pins": pins,
+        "files": {
+            part: {
+                "torchgeo_url": pins["mirror"] + pins["revision"] + f"/eurosat-{part}.txt",
+                "torchgeo_local_sha256": pins["mirror_sha256"][part],
+                "normalized_local_sha256": lock["torchgeo_normalized_sha256"][part],
+            }
+            for part in PARTS
+        },
+    }
+
+
 def published_split(
     locators: dict[str, str], counts: dict[str, int], lists: PublishedLists
 ) -> Partition:
-    pins = read_lock()["eurosat_candidate"]
+    lock = read_lock()
+    pins = lock["eurosat_candidate"]
+    expected = torchgeo_metadata(lock) if lists.google is None else None
     index = {PurePosixPath(path).name: sid for sid, path in locators.items()}
     require(len(index) == len(locators), "Неоднозначные имена EuroSAT")
     by_id = {}
     sources = {}
     for part in PARTS:
         name = f"eurosat-{part}.txt"
-        primary = lists.google / name
         mirror = lists.torchgeo / name
-        require(not primary.samefile(mirror), f"Нужны два отдельных источника {name}")
-        require(
-            max(primary.stat().st_size, mirror.stat().st_size) <= 2_000_000, f"Размер списка {name}"
-        )
-        raw = primary.read_bytes()
+        require(mirror.stat().st_size <= 2_000_000, f"Размер списка {name}")
         copy = mirror.read_bytes()
         digest = hashlib.sha256(copy).hexdigest()
         require(digest == pins["mirror_sha256"][part], f"SHA-256 копии TorchGeo {name}")
-        names = _names(raw, primary)
-        require(names == _names(copy, mirror), f"Расхождение Google и TorchGeo {name}")
+        names = _names(copy, mirror)
+        if lists.google is not None:
+            primary = lists.google / name
+            require(not primary.samefile(mirror), f"Нужны два отдельных источника {name}")
+            require(primary.stat().st_size <= 2_000_000, f"Размер списка {name}")
+            raw = primary.read_bytes()
+            require(names == _names(raw, primary), f"Расхождение Google и TorchGeo {name}")
         require(len(names) == counts[part], f"Размер части {part}")
         for filename in sorted(names):
             require(filename in index, f"Отсутствует {filename}")
@@ -60,13 +85,19 @@ def published_split(
             require(sid not in by_id, f"Пересечение частей {filename}")
             by_id[sid] = part
         sources[part] = {
-            "google_url": pins["primary"] + name,
             "torchgeo_url": pins["mirror"] + pins["revision"] + "/" + name,
-            "google_local_sha256": hashlib.sha256(raw).hexdigest(),
             "torchgeo_local_sha256": digest,
             "normalized_local_sha256": fingerprint(sorted(names)),
         }
+        if lists.google is not None:
+            sources[part].update(
+                google_url=pins["primary"] + name,
+                google_local_sha256=hashlib.sha256(raw).hexdigest(),
+            )
     require(by_id.keys() == locators.keys(), "Неполное покрытие EuroSAT")
+    if expected is not None:
+        require(sources == expected["files"], "Несовместимый состав списков TorchGeo")
+        return Partition(by_id, expected)
     return Partition(by_id, {"method": "google-research", "pins": pins, "files": sources})
 
 
@@ -101,7 +132,10 @@ def split_counts(spec: DatasetSpec, method: str) -> dict[str, int]:
     if spec.dataset_id != "eurosat_rgb":
         require(method == "official", f"Недопустимый метод разбиения {spec.dataset_id}")
         return spec.counts
-    require(method in ("google-research", "D03"), "Неизвестный метод разбиения EuroSAT")
+    require(
+        method in ("google-research", "torchgeo-published", "D03"),
+        "Неизвестный метод разбиения EuroSAT",
+    )
     if method == "D03":
         require(spec.size % 20 == 0, "Размер EuroSAT для D03")
         return {

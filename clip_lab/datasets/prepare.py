@@ -3,7 +3,7 @@
 import math
 import platform
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +12,7 @@ from typing import BinaryIO
 import numpy as np
 import PIL
 
-from . import storage
+from . import audit, storage
 from .base import ID_SCHEMA, DatasetAdapter, DatasetSpec, fingerprint, read_lock, require
 from .integrity import diagnostic, file_hash, rgb_hash
 from .splits import Partition, PublishedLists, check_partition, published_split, stratified_split
@@ -73,63 +73,31 @@ def _partition(
     require(all(not e.source_split for e in entries.values()), "Неожиданная часть EuroSAT")
     if d03:
         return stratified_split({sid: e.label for sid, e in entries.items()})
-    require(lists is not None, "Для EuroSAT нужны списки Google Research и TorchGeo")
+    require(lists is not None, "Для EuroSAT нужны списки разбиения")
     return published_split({sid: e.locator for sid, e in entries.items()}, spec.counts, lists)
 
 
-def _audit(path: Path, entries: dict[str, _Entry], parts: dict[str, str]) -> dict:
-    duplicates = defaultdict(list)
-    groups = defaultdict(list)
-    ids = sorted(entries)
-    for sid in ids:
-        entry = entries[sid]
-        duplicates[entry.digest].append(sid)
-        if entry.group:
-            groups[entry.group].append(sid)
+def _audit(
+    path: Path, spec: DatasetSpec, sha: str, entries: dict[str, _Entry], parts: dict[str, str]
+) -> dict:
     storage.write_csv(
         path / "provenance.csv",
         storage.PROVENANCE,
         ((sid, *e.key, e.locator, e.source_split, e.group) for sid, e in sorted(entries.items())),
     )
-    duplicate_sets = [items for items in duplicates.values() if len(items) > 1]
-    conflicts = 0
-    duplicate_rows = []
-    for items in duplicate_sets:
-        conflict = len({entries[i].label for i in items}) > 1
-        conflicts += int(conflict)
-        for sid in items:
-            duplicate_rows.append(
-                (entries[sid].digest, sid, parts[sid], entries[sid].label, int(conflict))
-            )
-    storage.write_csv(
-        path / "duplicates.csv",
-        ("content_sha256", "sample_id", "split", "class_id", "conflict"),
-        duplicate_rows,
+    result = audit.inspect_records(
+        {i: e.digest for i, e in entries.items()},
+        {i: e.label for i, e in entries.items()},
+        parts,
+        {i: e.group for i, e in entries.items() if e.group},
     )
-    overlaps = {g for g, items in groups.items() if len({parts[i] for i in items}) > 1}
-    storage.write_csv(
-        path / "groups.csv",
-        ("group_id", "sample_id", "split", "overlap"),
-        ((g, i, parts[i], int(g in overlaps)) for g, items in groups.items() for i in items),
-    )
-    known = sum(map(len, groups.values()))
-    status = "verified" if known == len(ids) else "insufficient_metadata"
-    if not groups:
-        status = "metadata_unavailable"
-    if overlaps:
-        status = "overlap_detected"
-    report = {
-        "exact_duplicate_sets": len(duplicate_sets),
-        "conflicting_sets": conflicts,
-        "group_status": status,
-        "group_coverage": known,
-        "groups_in_multiple_splits": len(overlaps),
-        "review_required": bool(duplicate_sets or overlaps),
-        "near_duplicates_checked": False,
-        "independence_established": False,
-    }
-    storage.write_json(path / "validation.json", report)
-    require(not conflicts, f"Конфликт меток одинаковых RGB, отчёт в {path}")
+    storage.write_csv(path / "duplicates.csv", audit.DUPLICATES, result.duplicates)
+    storage.write_csv(path / "groups.csv", audit.GROUPS, result.groups)
+    # При отказе исходная диагностика остаётся в pending.
+    storage.write_json(path / "validation.json", result.summary)
+    report = audit.checked_report(spec, sha, result, file_hash(path / "duplicates.csv"))
+    if report != result.summary:
+        storage.write_json(path / "validation.json", report)
     return report
 
 
@@ -223,7 +191,7 @@ def _prepare(
         require(file_hash(archive) == sha, "Архив изменился во время подготовки")
         partition = _partition(spec, entries, lists, d03)
         counts = check_partition(spec, {i: e.label for i, e in entries.items()}, partition)
-        report = _audit(path / "audit", entries, partition.by_id)
+        report = _audit(path / "audit", spec, sha, entries, partition.by_id)
         storage.write_csv(
             path / "classes.csv", storage.CLASSES, ((i, *c) for i, c in enumerate(spec.classes))
         )

@@ -31,6 +31,7 @@ def main() -> None:
     prepare.add_argument("archive", type=Path)
     prepare.add_argument("--root", type=Path, default=Path("data"))
     policy = prepare.add_mutually_exclusive_group()
+    policy.add_argument("--torchgeo", type=Path, help="Закреплённые списки TorchGeo без Google")
     policy.add_argument("--lists", type=Path, nargs=2, metavar=("GOOGLE", "TORCHGEO"))
     policy.add_argument("--d03", action="store_true", help="Только после согласования резерва D03")
     commands.add_parser("validate", help="Проверить техническую целостность версии").add_argument(
@@ -42,8 +43,13 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.action == "prepare":
-            if (args.dataset == "eurosat_rgb") != bool(args.lists or args.d03):
-                parser.error("Только для EuroSAT укажите --lists GOOGLE TORCHGEO либо --d03")
+            if (args.dataset == "eurosat_rgb") != bool(args.lists or args.torchgeo or args.d03):
+                parser.error(
+                    "Только для EuroSAT укажите --torchgeo DIR, --lists GOOGLE TORCHGEO либо --d03"
+                )
+            lists = PublishedLists(*args.lists) if args.lists else None
+            if args.torchgeo:
+                lists = PublishedLists(None, args.torchgeo)
             adapter = _ADAPTERS[args.dataset]()
             revision = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
@@ -56,14 +62,15 @@ def main() -> None:
                 adapter,
                 args.archive,
                 args.root,
-                lists=PublishedLists(*args.lists) if args.lists else None,
+                lists=lists,
                 d03=args.d03,
                 code_revision=revision.stdout.strip(),
             )
             print(path)
             info = json.loads((path / "manifest.json").read_bytes())
         elif args.action == "validate":
-            info = validate_dataset(args.path)
+            adapter = _ADAPTERS.get(args.path.parent.name)
+            info = validate_dataset(args.path, adapter().spec if adapter else None)
             print(info["dataset_id"], info["prepared_version"], info["counts"])
         else:
             verify_lock(read_lock(), args.paths)
