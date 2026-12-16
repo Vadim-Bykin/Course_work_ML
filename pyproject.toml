@@ -1,6 +1,7 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra -m 'not clip_integration'"
+markers = ["clip_integration: локальные веса CLIP и CUDA, запуск через -m clip_integration"]
 
 [tool.ruff]
 target-version = "py312"

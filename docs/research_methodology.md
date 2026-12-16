@@ -52,7 +52,7 @@
 
 ## 4. Расчёт ответов
 
-Метод опирается на [работу Radford и соавторов](https://arxiv.org/abs/2103.00020) и [описание CLIP](https://github.com/openai/CLIP). Кандидат на поставку весов — [OpenAI CLIP ViT-B/32](https://huggingface.co/openai/clip-vit-base-patch32).
+Метод опирается на [работу Radford и соавторов](https://arxiv.org/abs/2103.00020) и [описание CLIP](https://github.com/openai/CLIP). Для [OpenAI CLIP ViT-B/32](https://huggingface.co/openai/clip-vit-base-patch32) на Э1.2 закреплены [ревизия процессора и происхождение весов Safetensors](environment.md#источник-и-целостность).
 
 Шаги 1–2 задают общую обработку визуальных признаков. Шаги 3–5 относятся к текстовой ветке. В E4 и согласованной E5 класс выбирается по выходам сохранённого классификатора без текстового кодировщика и без изменения поиска.
 

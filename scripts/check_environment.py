@@ -98,6 +98,21 @@ def runtime_version(torch: ModuleType) -> str:
     return f"{value.value // 1000}.{value.value % 1000 // 10}"
 
 
+def configure_fp32(torch: ModuleType) -> None:
+    """Запретить TF32, включая отдельную настройку свёрток CLIP в cuDNN."""
+    if os.getenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
+        raise RuntimeError("Отключите TORCH_ALLOW_TF32_CUBLAS_OVERRIDE для проверки FP32")
+    torch.backends.fp32_precision = "ieee"
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    torch.backends.cudnn.fp32_precision = "ieee"
+    torch.backends.cudnn.conv.fp32_precision = "ieee"
+    matmul = torch.backends.cuda.matmul.fp32_precision
+    conv = torch.backends.cudnn.conv.fp32_precision
+    if matmul != "ieee" or conv != "ieee":
+        raise RuntimeError("Не удалось отключить TF32 для матричных операций и свёрток")
+    print(f"FP32 · matmul = {matmul}, cuDNN conv = {conv} (TF32 отключён)")
+
+
 def diagnose(request: str, batch_size: int) -> None:
     print(f"Python {platform.python_version()} · {platform.platform()} · {platform.machine()}")
     check_imports()
@@ -106,12 +121,7 @@ def diagnose(request: str, batch_size: int) -> None:
     print(f"CUDA сборки PyTorch: {torch.version.cuda or 'CPU-сборка'}")
     if torch.version.cuda and sys.platform == "win32":
         print(f"CUDA Runtime: {runtime_version(torch)}")
-    if os.getenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
-        raise RuntimeError("Отключите TORCH_ALLOW_TF32_CUBLAS_OVERRIDE для проверки FP32")
-    torch.backends.fp32_precision = "ieee"
-    torch.backends.cuda.matmul.fp32_precision = "ieee"
-    torch.backends.cudnn.fp32_precision = "ieee"
-    print("Точность FP32 · matmul и cuDNN: ieee (TF32 отключён)")
+    configure_fp32(torch)
     check_matrix("cpu", batch_size)
 
     available = torch.cuda.is_available()
