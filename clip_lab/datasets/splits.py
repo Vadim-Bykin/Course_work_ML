@@ -96,6 +96,22 @@ def stratified_split(labels: dict[str, int]) -> Partition:
     )
 
 
+def split_counts(spec: DatasetSpec, method: str) -> dict[str, int]:
+    """Допустимые размеры для подготовки и независимой проверки одной и той же схемы."""
+    if spec.dataset_id != "eurosat_rgb":
+        require(method == "official", f"Недопустимый метод разбиения {spec.dataset_id}")
+        return spec.counts
+    require(method in ("google-research", "D03"), "Неизвестный метод разбиения EuroSAT")
+    if method == "D03":
+        require(spec.size % 20 == 0, "Размер EuroSAT для D03")
+        return {
+            "train": spec.size * 14 // 20,
+            "val": spec.size * 3 // 20,
+            "test": spec.size * 3 // 20,
+        }
+    return spec.counts
+
+
 def check_partition(
     spec: DatasetSpec, labels: dict[str, int], partition: Partition
 ) -> dict[str, int]:
@@ -103,14 +119,7 @@ def check_partition(
         labels.keys() == partition.by_id.keys() and len(labels) == spec.size,
         "Неполное покрытие выборок",
     )
-    counts = spec.counts
-    if partition.metadata["method"] == "D03":
-        require(spec.dataset_id == "eurosat_rgb" and spec.size % 20 == 0, "Размер EuroSAT для D03")
-        counts = {
-            "train": spec.size * 14 // 20,
-            "val": spec.size * 3 // 20,
-            "test": spec.size * 3 // 20,
-        }
+    counts = split_counts(spec, partition.metadata["method"])
     require(Counter(partition.by_id.values()) == counts, "Неверная численность частей")
     for part in counts:
         frequencies = Counter(labels[i] for i, p in partition.by_id.items() if p == part)

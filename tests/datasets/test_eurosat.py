@@ -11,20 +11,29 @@ from clip_lab.datasets import (
     DatasetError,
     EuroSatAdapter,
     PublishedLists,
+    build_lock,
     iter_images,
     load_provenance,
+    prepare,
     prepare_dataset,
     read_lock,
     splits,
     validate_dataset,
+    verify_lock,
 )
+from clip_lab.datasets.base import fingerprint
+from clip_lab.datasets.storage import write_json
 
 from .conftest import miniature
 
 
-def _jpeg(color: int, mode: str = "RGB", size: int = 64) -> bytes:
+def _synthetic_d03(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(prepare, "read_lock", lambda: {"approved_eurosat_method": "D03"})
+
+
+def _jpeg(color: int, mode: str = "RGB", size: int = 64, green: int = 60) -> bytes:
     stream = io.BytesIO()
-    image = Image.new(mode, (size, size), color if mode == "L" else (color, 60, 130))
+    image = Image.new(mode, (size, size), color if mode == "L" else (color, green, 130))
     image.save(stream, format="JPEG")
     return stream.getvalue()
 
@@ -35,7 +44,8 @@ def _archive(path: Path, issue: str = "") -> EuroSatAdapter:
         for c, (category, _) in enumerate(adapter.spec.classes):
             for i in range(10):
                 name = f"{category}/{category}_{i}.jpg"
-                data = _jpeg(c * 24 + i * 2)
+                # Разводим цвета по двум каналам, чтобы JPEG не создал случайные совпадения.
+                data = _jpeg(c * 24, green=20 * i)
                 if i == 0 and c == 0:
                     if issue == "category":
                         name = "Other/Other_0.jpg"
@@ -52,7 +62,7 @@ def _archive(path: Path, issue: str = "") -> EuroSatAdapter:
                     if issue == "ambiguous":
                         name = "other/AnnualCrop/AnnualCrop_1.jpg"
                     if issue == "duplicate_content":
-                        data = _jpeg(2)
+                        data = _jpeg(0, green=20)
                 archive.writestr("EuroSAT_RGB/" + name, data)
     miniature(adapter, path, {"train": 60, "val": 20, "test": 20})
     return adapter
@@ -112,7 +122,10 @@ def test_published_and_d03(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     for sample in iter_images(path, "test"):
         assert provenance[sample.sample_id]["source_locator"].endswith(("_8.jpg", "_9.jpg"))
         assert sample.image.shape == (64, 64, 3)
-        assert np.allclose(sample.image[0, 0, 1:], [60, 130], atol=2)
+        name = provenance[sample.sample_id]["source_locator"]
+        expected_green = 160 if name.endswith("_8.jpg") else 180
+        assert np.allclose(sample.image[0, 0, 1:], [expected_green, 130], atol=2)
+    _synthetic_d03(monkeypatch)
     fallback = prepare_dataset(adapter, source, tmp_path, d03=True)
     metadata = validate_dataset(fallback)
     assert metadata["counts"] == {"train": 70, "val": 15, "test": 15}
@@ -130,6 +143,68 @@ def test_d03_canonical() -> None:
     assert list(a.by_id) == sorted(labels)
     for part, n in [("train", 14), ("val", 3), ("test", 3)]:
         assert sum(labels[i] == 0 and p == part for i, p in a.by_id.items()) == n
+
+
+@pytest.mark.parametrize("method", ["google-research", "D03"])
+def test_lock_requires_specific_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    source = tmp_path / "rgb.zip"
+    adapter = _archive(source)
+    lists = _lists(tmp_path, adapter, monkeypatch)
+    if method == "D03":
+        _synthetic_d03(monkeypatch)
+    options = {"lists": lists} if method == "google-research" else {"d03": True}
+    path = prepare_dataset(adapter, source, tmp_path, **options)
+    info = validate_dataset(path)
+    assert info["partition"]["method"] == method
+    expected = {"eurosat_rgb": adapter.spec}
+    pins = {
+        "schema_version": 1,
+        "sources": {"eurosat_rgb": adapter.spec.source},
+        "eurosat_candidate": splits.read_lock()["eurosat_candidate"],
+    }
+    with pytest.raises(DatasetError, match="не согласован"):
+        build_lock(pins, [path], expected=expected)
+    lock = build_lock(dict(pins, approved_eurosat_method=method), [path], expected=expected)
+    verify_lock(lock, [path], expected=expected)
+    other = "D03" if method == "google-research" else "google-research"
+    for operation in (build_lock, verify_lock):
+        with pytest.raises(DatasetError, match="не согласован"):
+            operation(dict(lock, approved_eurosat_method=other), [path], expected=expected)
+
+
+@pytest.mark.parametrize("approved", [None, "google-research"])
+def test_d03_without_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: str | None
+) -> None:
+    source = tmp_path / "rgb.zip"
+    adapter = _archive(source)
+    monkeypatch.setattr(prepare, "read_lock", lambda: {"approved_eurosat_method": approved})
+    with pytest.raises(DatasetError, match="отдельного согласования"):
+        prepare_dataset(adapter, source, tmp_path, d03=True)
+    assert not (tmp_path / "staging").exists()
+
+
+@pytest.mark.parametrize("change", ["seed", "ratio", "method"])
+def test_changed_d03_metadata(tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "rgb.zip"
+    adapter = _archive(source)
+    _synthetic_d03(monkeypatch)
+    path = prepare_dataset(adapter, source, tmp_path, d03=True)
+    info = validate_dataset(path)
+    field, value = {
+        "seed": ("random_state", [42, 17]),
+        "ratio": ("test_size", [0.2, 0.5]),
+        "method": ("method", "unknown"),
+    }[change]
+    info["partition"][field] = value
+    info.pop("prepared_version")
+    version = fingerprint(info)
+    write_json(path / "manifest.json", dict(info, prepared_version=version))
+    path = path.rename(path.parent / version)
+    with pytest.raises(DatasetError, match="разбиения"):
+        validate_dataset(path, adapter.spec)
 
 
 @pytest.mark.parametrize(

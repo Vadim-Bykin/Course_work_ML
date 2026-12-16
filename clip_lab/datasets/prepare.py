@@ -13,7 +13,7 @@ import numpy as np
 import PIL
 
 from . import storage
-from .base import ID_SCHEMA, DatasetAdapter, DatasetSpec, fingerprint, require
+from .base import ID_SCHEMA, DatasetAdapter, DatasetSpec, fingerprint, read_lock, require
 from .integrity import diagnostic, file_hash, rgb_hash
 from .splits import Partition, PublishedLists, check_partition, published_split, stratified_split
 
@@ -66,13 +66,12 @@ def _partition(
     spec: DatasetSpec, entries: dict[str, _Entry], lists: PublishedLists | None, d03: bool
 ) -> Partition:
     if spec.dataset_id != "eurosat_rgb":
-        require(lists is None and not d03, "Изменение официальных частей запрещено")
+        require(lists is None, "Изменение официальных частей запрещено")
         return Partition(
             {sid: e.source_split for sid, e in entries.items()}, {"method": "official"}
         )
     require(all(not e.source_split for e in entries.values()), "Неожиданная часть EuroSAT")
     if d03:
-        require(lists is None, "D03 несовместим с опубликованными списками")
         return stratified_split({sid: e.label for sid, e in entries.items()})
     require(lists is not None, "Для EuroSAT нужны списки Google Research и TorchGeo")
     return published_split({sid: e.locator for sid, e in entries.items()}, spec.counts, lists)
@@ -179,6 +178,12 @@ def prepare_dataset(
 ) -> Path:
     """Работает только с локальными файлами. Повтор сверяет существующую версию."""
     spec = adapter.spec
+    if d03:
+        require(spec.dataset_id == "eurosat_rgb" and lists is None, "Недопустимый резерв D03")
+        require(
+            read_lock().get("approved_eurosat_method") == "D03",
+            "Резерв D03 требует отдельного согласования",
+        )
     with diagnostic(archive):
         require(file_hash(archive, "md5") == spec.source["md5"], "MD5 поставки не совпадает")
         sha = file_hash(archive)

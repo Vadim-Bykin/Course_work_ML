@@ -9,7 +9,10 @@ import numpy as np
 import pytest
 
 from clip_lab.datasets import (
+    BloodMnistAdapter,
+    Cifar10Adapter,
     DatasetError,
+    EuroSatAdapter,
     ImageSample,
     build_lock,
     iter_images,
@@ -21,6 +24,9 @@ from clip_lab.datasets import (
     validate_dataset,
     verify_lock,
 )
+from clip_lab.datasets.base import fingerprint
+from clip_lab.datasets.integrity import file_hash
+from clip_lab.datasets.storage import write_json
 from scripts import prepare_datasets
 
 
@@ -82,7 +88,8 @@ def test_cli_synthetic(
     assert validate_dataset(path)["dataset_id"] == "synthetic"
     monkeypatch.setattr(sys, "argv", ["prepare_datasets", "validate", str(path)])
     prepare_datasets.main()
-    assert path.name in capsys.readouterr().out
+    result = capsys.readouterr()
+    assert path.name in result.out and "техническая целостность" in result.err
 
 
 def test_interrupted_validation(synthetic, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,15 +142,16 @@ def test_reproducibility_and_lock(synthetic, tmp_path: Path) -> None:
     assert prepare_dataset(adapter, copy, tmp_path) == a
     assert (a / "run.json").read_bytes() == run
     pins = {"schema_version": 1, "sources": {"synthetic": adapter.spec.source}, "prepared": {}}
+    expected = {"synthetic": adapter.spec}
     with pytest.raises(DatasetError):
         verify_lock(pins, [a])
-    lock = build_lock(pins, [a])
+    lock = build_lock(pins, [a], expected=expected)
     file = tmp_path / "lock.json"
     file.write_text(json.dumps(lock), encoding="utf-8")
-    verify_lock(read_lock(file), [b])
+    verify_lock(read_lock(file), [b], expected=expected)
     lock["prepared"]["synthetic"]["artifacts"]["classes.csv"] = "incorrect"
     with pytest.raises(DatasetError, match="Несовпадение"):
-        verify_lock(lock, [b])
+        verify_lock(lock, [b], expected=expected)
 
 
 @pytest.mark.parametrize(
@@ -178,6 +186,176 @@ def test_audit(synthetic, tmp_path: Path, mode: str) -> None:
     assert report["exact_duplicate_sets"] == int(mode == "duplicate")
     assert report["groups_in_multiple_splits"] == int(mode == "overlap")
     assert len({r["sample_id"] for r in load_provenance(path)}) == 12
+    assert len(list(iter_images(path, "test"))) == 3
+    assert validate_dataset(path)["audit"] == report
+    expected = {"synthetic": adapter.spec}
+    pins = {"schema_version": 1, "sources": {"synthetic": adapter.spec.source}}
+    with pytest.raises(DatasetError, match="Требуется решение"):
+        build_lock(pins, [path], expected=expected)
+    original = (path / "manifest.json").read_bytes()
+    review = {
+        "prepared_version": path.name,
+        "audit_sha256": hashlib.sha256((path / "audit/validation.json").read_bytes()).hexdigest(),
+        "decision": "retain",
+        "reason": f"Искусственное совпадение {mode} задано тестом. Сохраняем 12 записей.",
+    }
+    pins["audit_reviews"] = {"synthetic": review}
+    lock = build_lock(pins, [path], expected=expected)
+    verify_lock(lock, [path], expected=expected)
+    assert (path / "manifest.json").read_bytes() == original
+    assert validate_dataset(path)["audit"]["review_required"]
+    for bad in (
+        {},
+        {"another": review},
+        {"synthetic": dict(review, prepared_version="0" * 64)},
+        {"synthetic": dict(review, audit_sha256="0" * 64)},
+        {"synthetic": dict(review, decision="reject")},
+        {"synthetic": dict(review, reason="  ")},
+    ):
+        invalid = dict(lock, audit_reviews=bad)
+        for operation in (build_lock, verify_lock):
+            with pytest.raises(DatasetError, match="аудит"):
+                operation(invalid, [path], expected=expected)
+
+
+def test_review_cannot_override_conflicting_pixels(synthetic, tmp_path: Path) -> None:
+    adapter, source = synthetic
+    adapter.mode = "duplicate"
+    path = prepare_dataset(adapter, source, tmp_path)
+    manifest = validate_dataset(path)
+    # Меняем классы по кругу, сохраняя мощности классов и порядок идентификаторов.
+    refs = load_references(path, "test")
+    file = path / "references/test.csv"
+    file.write_text(
+        "sample_id,class_id\n"
+        + "".join(f"{sid},{(label + 1) % 3}\n" for sid, label in refs.items()),
+        encoding="utf-8",
+        newline="",
+    )
+    manifest["artifacts"]["references/test.csv"] = file_hash(file)
+    manifest.pop("prepared_version")
+    version = fingerprint(manifest)
+    write_json(path / "manifest.json", dict(manifest, prepared_version=version))
+    path = path.rename(path.parent / version)
+    review = {
+        "decision": "retain",
+        "reason": "Искусственное решение для отрицательной проверки",
+        "prepared_version": version,
+        "audit_sha256": file_hash(path / "audit/validation.json"),
+    }
+    pins = {
+        "schema_version": 1,
+        "sources": {"synthetic": adapter.spec.source},
+        "audit_reviews": {"synthetic": review},
+    }
+    with pytest.raises(DatasetError, match="Конфликт меток"):
+        build_lock(pins, [path], expected={"synthetic": adapter.spec})
+
+
+@pytest.mark.parametrize("status", ["metadata_unavailable", "insufficient_metadata"])
+def test_missing_groups_are_a_limitation(
+    synthetic, tmp_path: Path, status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, source = synthetic
+    records = adapter.iter_records
+
+    def incomplete(archive: Path):
+        for i, record in enumerate(records(archive)):
+            yield replace(
+                record, group_id="g0" if i == 0 and status == "insufficient_metadata" else None
+            )
+
+    monkeypatch.setattr(adapter, "iter_records", incomplete)
+    path = prepare_dataset(adapter, source, tmp_path)
+    report = validate_dataset(path)["audit"]
+    assert report["group_status"] == status and not report["independence_established"]
+    pins = {"schema_version": 1, "sources": {"synthetic": adapter.spec.source}}
+    expected = {"synthetic": adapter.spec}
+    lock = build_lock(pins, [path], expected=expected)
+    assert "audit_reviews" not in lock
+    verify_lock(lock, [path], expected=expected)
+
+
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("size", "количество объектов"),
+        ("classes", "словарь"),
+        ("order", "словарь"),
+        ("shape", "разрешение"),
+        ("counts", "Размеры частей"),
+        ("parts", "Размеры частей"),
+        ("source", "источник"),
+        ("id", "dataset_id"),
+    ],
+)
+def test_consistent_version_against_wrong_spec(
+    synthetic, tmp_path: Path, case: str, match: str
+) -> None:
+    adapter, source = synthetic
+    path = prepare_dataset(adapter, source, tmp_path)
+    spec = adapter.spec
+    pins = {"schema_version": 1, "sources": {"synthetic": spec.source}}
+    assert validate_dataset(path)["prepared_version"] == path.name
+    lock = build_lock(pins, [path], expected={"synthetic": spec})
+    changes = {
+        "size": dict(counts={"train": 7, "val": 3, "test": 3}),
+        "classes": dict(classes=spec.classes[:-1]),
+        "order": dict(classes=spec.classes[::-1]),
+        "shape": dict(shape=(7, 4, 3)),
+        "counts": dict(counts={"train": 3, "val": 6, "test": 3}),
+        "parts": dict(counts={"train": 9, "test": 3}),
+        "source": dict(source=dict(spec.source, version="v2")),
+        "id": dict(dataset_id="other"),
+    }
+    expected = {"synthetic": replace(spec, **changes[case])}
+    for operation in (build_lock, verify_lock):
+        with pytest.raises(DatasetError, match=match):
+            operation(lock, [path], expected=expected)
+
+
+def test_default_specs_are_independent(synthetic, tmp_path: Path) -> None:
+    adapter, source = synthetic
+    official = Cifar10Adapter.spec
+    adapter.spec = replace(adapter.spec, dataset_id=official.dataset_id)
+    path = prepare_dataset(adapter, source, tmp_path)
+    # Подмена источника сразу в паспорте и переданном lock не меняет спецификацию адаптера.
+    manifest = validate_dataset(path)
+    assert manifest["counts"] != official.counts
+    pins = read_lock()
+    pins["sources"][official.dataset_id] = adapter.spec.source
+    with pytest.raises(DatasetError, match="источник"):
+        build_lock(pins, [path])
+    assert {
+        cls.spec.dataset_id: cls.spec.size
+        for cls in (Cifar10Adapter, EuroSatAdapter, BloodMnistAdapter)
+    } == {"cifar10": 60000, "eurosat_rgb": 27000, "bloodmnist_224": 17092}
+
+
+@pytest.mark.parametrize(
+    "key,method",
+    [
+        ("cifar10", "D03"),
+        ("bloodmnist_224", "D03"),
+        ("synthetic", "other"),
+    ],
+)
+def test_disallowed_protocol(synthetic, tmp_path: Path, key: str, method: str) -> None:
+    adapter, source = synthetic
+    adapter.spec = replace(adapter.spec, dataset_id=key)
+    path = prepare_dataset(adapter, source, tmp_path)
+    manifest = validate_dataset(path)
+    manifest["partition"]["method"] = method
+    manifest.pop("prepared_version")
+    version = fingerprint(manifest)
+    write_json(path / "manifest.json", dict(manifest, prepared_version=version))
+    path = path.rename(path.parent / version)
+    with pytest.raises(DatasetError, match="метод разбиения"):
+        build_lock(
+            {"schema_version": 1, "sources": {key: adapter.spec.source}},
+            [path],
+            expected={key: adapter.spec},
+        )
 
 
 def test_reordered_pixels(synthetic, tmp_path: Path) -> None:

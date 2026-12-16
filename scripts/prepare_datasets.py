@@ -33,12 +33,12 @@ def main() -> None:
     policy = prepare.add_mutually_exclusive_group()
     policy.add_argument("--lists", type=Path, nargs=2, metavar=("GOOGLE", "TORCHGEO"))
     policy.add_argument("--d03", action="store_true", help="Только после согласования резерва D03")
-    commands.add_parser("validate", help="Полностью проверить версию").add_argument(
+    commands.add_parser("validate", help="Проверить техническую целостность версии").add_argument(
         "path", type=Path
     )
-    commands.add_parser("verify-lock", help="Сверить полный комплект").add_argument(
-        "paths", type=Path, nargs="+"
-    )
+    commands.add_parser(
+        "verify-lock", help="Сверить комплект, спецификации и решения по аудиту"
+    ).add_argument("paths", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
@@ -67,8 +67,9 @@ def main() -> None:
             print(info["dataset_id"], info["prepared_version"], info["counts"])
         else:
             verify_lock(read_lock(), args.paths)
-            print("Комплект соответствует datasets.lock.json")
+            print("Комплект соответствует спецификациям, решениям и datasets.lock.json")
             return
+        print("Проверена только техническая целостность версии.", file=sys.stderr)
         if info["audit"]["review_required"]:
             print("Требуется разбор совпадений RGB или пересечений групп в audit/", file=sys.stderr)
     except (DatasetError, OSError, subprocess.CalledProcessError) as exc:

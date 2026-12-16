@@ -3,13 +3,17 @@
 import csv
 import json
 from collections import Counter
-from collections.abc import Iterable, Iterator
-from pathlib import Path
+from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 
 from .base import ID_SCHEMA, PARTS, DatasetSpec, ImageSample, canonical, fingerprint, require
+from .bloodmnist import BloodMnistAdapter
+from .cifar10 import Cifar10Adapter
+from .eurosat import EuroSatAdapter
 from .integrity import diagnostic, file_hash, rgb_hash
+from .splits import split_counts, stratified_split
 
 SCHEMA = 1
 CLASSES = ("class_id", "source_name", "display_name")
@@ -91,11 +95,13 @@ def _checked(path: Path, manifest: dict, name: str) -> Path:
     return file
 
 
-def _images(path: Path, manifest: dict, part: str, *, full: bool) -> Iterator[ImageSample]:
+def _images(
+    path: Path, manifest: dict, part: str, *, digests: dict[str, str] | None = None
+) -> Iterator[ImageSample]:
     require(part in manifest["counts"], f"Неизвестная часть {part}")
     listing = _checked(path, manifest, f"splits/{part}.csv")
     name = f"images/{part}.npy"
-    if not full:
+    if digests is None:
         _checked(path, manifest, name)
     array = np.load(path / name, mmap_mode="r", allow_pickle=False)
     height, width, channels = manifest["shape"]
@@ -118,11 +124,12 @@ def _images(path: Path, manifest: dict, part: str, *, full: bool) -> Iterator[Im
         )
         previous = sid
         rows += 1
-        if full:
+        if digests is not None:
             require(rgb_hash(array[i]) == digest, f"Несовпадение RGB {part} #{i} {sid}")
+            digests[sid] = digest
         yield ImageSample(sid, array[i])
     require(rows == len(array), f"Неверное количество строк {part}")
-    if full:
+    if digests is not None:
         _checked(path, manifest, name)
 
 
@@ -131,7 +138,7 @@ def iter_images(path: Path, part: str) -> Iterator[ImageSample]:
     with diagnostic(path):
         manifest = _manifest(path)
         require(path.parent.name == manifest["dataset_id"], "Версия не опубликована")
-        yield from _images(path, manifest, part, full=False)
+        yield from _images(path, manifest, part)
 
 
 def load_classes(path: Path) -> tuple[tuple[str, str], ...]:
@@ -168,6 +175,61 @@ def load_provenance(path: Path) -> Iterator[dict[str, str]]:
             yield dict(zip(PROVENANCE, row, strict=True))
 
 
+def _check_audit(
+    report: dict, digests: dict[str, str], labels: dict[str, int], overlaps: set[str]
+) -> None:
+    # Даже согласованное решение не отменяет проверку самих пикселей и меток.
+    by_digest = {}
+    duplicates = set()
+    for sid, digest in digests.items():
+        if digest in by_digest:
+            require(by_digest[digest] == labels[sid], f"Конфликт меток одинаковых RGB {sid}")
+            duplicates.add(digest)
+        by_digest[digest] = labels[sid]
+    require(
+        report["conflicting_sets"] == 0
+        and report["exact_duplicate_sets"] == len(duplicates)
+        and report["groups_in_multiple_splits"] == len(overlaps)
+        and report["review_required"] is bool(duplicates or overlaps),
+        "Результат аудита расходится с данными",
+    )
+
+
+def _check_provenance(
+    path: Path, spec: DatasetSpec, partition: dict, membership: dict[str, str]
+) -> set[str]:
+    """Сверяет исходные записи с частями и возвращает группы из нескольких частей."""
+    method = partition["method"]
+    groups = {}
+    overlaps = set()
+    names = {part: [] for part in spec.counts}
+    for row in load_provenance(path):
+        sid = row["sample_id"]
+        require(
+            sid == spec.sample_id((row["source_key"], int(row["source_index"])))
+            and sid in membership,
+            f"Происхождение {sid}",
+        )
+        part = membership.pop(sid)
+        original = part if method == "official" else ""
+        require(row["source_split"] == original, f"Изменена официальная часть {sid}")
+        group = row["group_id"]
+        if group and groups.setdefault(group, part) != part:
+            overlaps.add(group)
+        if method == "google-research":
+            names[part].append(PurePosixPath(row["source_locator"]).name)
+    require(not membership, "Нет сведений о происхождении")
+    if method == "google-research":
+        for part in PARTS:
+            source = partition["files"][part]
+            require(
+                source["normalized_local_sha256"] == fingerprint(sorted(names[part]))
+                and source["torchgeo_local_sha256"] == partition["pins"]["mirror_sha256"][part],
+                f"Несовместимый список Google Research или TorchGeo {part}",
+            )
+    return overlaps
+
+
 def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
     """Полная проверка в контуре подготовки, включая каждую строку изображения."""
     with diagnostic(path):
@@ -181,68 +243,114 @@ def validate_dataset(path: Path, expected: DatasetSpec | None = None) -> dict:
             manifest["counts"],
         )
         require(len(classes) == manifest["num_classes"], "Число классов")
+        method = manifest["partition"]["method"]
         if expected is not None:
-            require(
-                (spec.dataset_id, spec.source, spec.shape, spec.classes, spec.size)
-                == (
-                    expected.dataset_id,
-                    expected.source,
-                    expected.shape,
-                    expected.classes,
-                    expected.size,
-                ),
-                "Несовместимая поставка или словарь",
-            )
-            if manifest["partition"]["method"] != "D03":
-                require(spec.counts == expected.counts, "Размеры частей не совпадают")
+            require(spec.dataset_id == expected.dataset_id, "Неверный dataset_id")
+            require(spec.source == expected.source, "Несовместимая поставка — источник")
+            require(spec.shape == expected.shape, "Несовместимое разрешение RGB")
+            require(spec.classes == expected.classes, "Несовместимая поставка — словарь классов")
+            require(spec.size == expected.size, "Неверное количество объектов")
+        require(
+            spec.counts == split_counts(expected or spec, method), "Размеры частей не совпадают"
+        )
         membership = {}
+        labels = {}
+        digests = {}
         for part in spec.counts:
-            ids = [sample.sample_id for sample in _images(path, manifest, part, full=True)]
+            ids = [sample.sample_id for sample in _images(path, manifest, part, digests=digests)]
             refs = load_references(path, part)
             require(ids == list(refs), f"Идентификаторы эталонов {part}")
             require(membership.keys().isdisjoint(ids), f"Пересечение частей {part}")
             membership.update(dict.fromkeys(ids, part))
+            labels.update(refs)
             counts = Counter(refs.values())
             require(
                 [counts[i] for i in range(len(classes))] == manifest["class_counts"][part]
                 and len(counts) == len(classes),
                 f"Распределение классов {part}",
             )
-        for row in load_provenance(path):
-            sid = row["sample_id"]
+        if method == "D03":
+            replay = stratified_split(labels)
             require(
-                sid == spec.sample_id((row["source_key"], int(row["source_index"])))
-                and sid in membership,
-                f"Происхождение {sid}",
+                replay.metadata == manifest["partition"] and replay.by_id == membership,
+                "Параметры или состав разбиения D03 не совпадают",
             )
-            part = membership.pop(sid)
-            original = part if manifest["partition"]["method"] == "official" else ""
-            require(row["source_split"] == original, f"Изменена официальная часть {sid}")
-        require(not membership, "Нет сведений о происхождении")
+        overlaps = _check_provenance(path, spec, manifest["partition"], membership)
         for name in AUDIT_FILES:
             if name != "audit/provenance.csv":
                 _checked(path, manifest, name)
         require(
-            json.loads((path / "audit/validation.json").read_bytes()) == manifest["audit"]
-            and manifest["audit"]["conflicting_sets"] == 0,
+            json.loads((path / "audit/validation.json").read_bytes()) == manifest["audit"],
             "Неверный результат аудита",
         )
+        _check_audit(manifest["audit"], digests, labels, overlaps)
         return manifest
 
 
-def build_lock(pins: dict, paths: Iterable[Path]) -> dict:
+def _check_review(manifest: dict, reviews: dict) -> None:
+    key = manifest["dataset_id"]
+    if not manifest["audit"]["review_required"]:
+        require(key not in reviews, f"Лишнее решение по аудиту {key}")
+        return
+    review = reviews.get(key)
+    require(isinstance(review, dict), f"Требуется решение по аудиту {key}")
+    require(
+        review.get("prepared_version") == manifest["prepared_version"]
+        and review.get("audit_sha256") == manifest["artifacts"]["audit/validation.json"],
+        f"Решение по аудиту {key} относится к другой версии или отчёту",
+    )
+    reason = review.get("reason")
+    require(
+        review.get("decision") == "retain" and isinstance(reason, str) and bool(reason.strip()),
+        f"Нет решения сохранить состав и обоснования по аудиту {key}",
+    )
+
+
+def build_lock(
+    pins: dict, paths: Iterable[Path], *, expected: Mapping[str, DatasetSpec] | None = None
+) -> dict:
     """Создаёт кандидата для ревью в памяти. Запись в Git не выполняется."""
+    if expected is None:
+        expected = {
+            cls.spec.dataset_id: cls.spec
+            for cls in (Cifar10Adapter, EuroSatAdapter, BloodMnistAdapter)
+        }
+    require(
+        pins.get("schema_version") == 1
+        and bool(expected)
+        and isinstance(pins.get("sources"), dict)
+        and expected.keys() == pins["sources"].keys(),
+        "Неверный комплект ожидаемых спецификаций",
+    )
+    reviews = pins.get("audit_reviews", {})
+    require(
+        isinstance(reviews, dict) and reviews.keys() <= expected.keys(),
+        "Неверный набор решений по аудиту",
+    )
     prepared = {}
     for path in paths:
-        manifest = validate_dataset(path)
-        key = manifest["dataset_id"]
+        key = path.parent.name
+        require(key in expected and key not in prepared, f"Неожиданный или повторный набор {key}")
+        spec = expected[key]
         require(
-            key not in prepared and pins["sources"].get(key) == manifest["source"],
+            isinstance(spec, DatasetSpec) and spec.dataset_id == key, f"Неверный dataset_id {key}"
+        )
+        manifest = validate_dataset(path, spec)
+        require(
+            pins["sources"][key] == spec.source,
             f"Неверный источник {key}",
         )
-        if manifest["partition"]["method"] == "google-research":
+        _check_review(manifest, reviews)
+        method = manifest["partition"]["method"]
+        if key == "eurosat_rgb":
             require(
-                pins["eurosat_candidate"] == manifest["partition"]["pins"], "Несовместимые списки"
+                method == pins.get("approved_eurosat_method"),
+                "Метод разбиения EuroSAT не согласован или не совпадает с выбранным",
+            )
+        if method == "google-research":
+            require(
+                pins.get("eurosat_candidate") == manifest["partition"]["pins"],
+                "Несовместимые списки",
             )
         prepared[key] = {
             field: manifest[field]
@@ -252,9 +360,11 @@ def build_lock(pins: dict, paths: Iterable[Path]) -> dict:
     return dict(pins, prepared=prepared)
 
 
-def verify_lock(lock: dict, paths: Iterable[Path]) -> None:
+def verify_lock(
+    lock: dict, paths: Iterable[Path], *, expected: Mapping[str, DatasetSpec] | None = None
+) -> None:
     require(
         lock.get("schema_version") == 1 and bool(lock.get("prepared")),
         "Пустой или несовместимый lock-файл",
     )
-    require(build_lock(lock, paths) == lock, "Несовпадение с datasets.lock.json")
+    require(build_lock(lock, paths, expected=expected) == lock, "Несовпадение с datasets.lock.json")
