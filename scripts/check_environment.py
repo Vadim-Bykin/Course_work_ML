@@ -10,6 +10,11 @@ from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from clip_lab.runtime import configure_fp32, select_device
+
 CACHE = Path(__file__).resolve().parents[1] / ".cache"
 PACKAGES = {
     "torch": "torch",
@@ -46,6 +51,7 @@ def check_medmnist() -> None:
 
 
 def check_imports() -> None:
+    os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ.setdefault("MPLCONFIGDIR", str(CACHE / "matplotlib"))
     os.environ.setdefault("HF_HOME", str(CACHE / "huggingface"))
     for package, module in PACKAGES.items():
@@ -57,14 +63,6 @@ def check_imports() -> None:
             print(f"{package} {version(package)}")
         except Exception as exc:
             raise RuntimeError(f"Ошибка импорта {package} ({module}): {exc}") from exc
-
-
-def select_device(request: str, available: bool) -> str:
-    if request not in {"auto", "cpu", "cuda"}:
-        raise ValueError(f"Неизвестное устройство: {request}")
-    if request == "cuda" and not available:
-        raise RuntimeError("CUDA запрошена явно, но недоступна. Проверьте драйвер и сборку torch.")
-    return "cuda" if available and request != "cpu" else "cpu"
 
 
 def check_matrix(device: str, batch_size: int) -> None:
@@ -98,31 +96,22 @@ def runtime_version(torch: ModuleType) -> str:
     return f"{value.value // 1000}.{value.value % 1000 // 10}"
 
 
-def configure_fp32(torch: ModuleType) -> None:
-    """Запретить TF32, включая отдельную настройку свёрток CLIP в cuDNN."""
-    if os.getenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
-        raise RuntimeError("Отключите TORCH_ALLOW_TF32_CUBLAS_OVERRIDE для проверки FP32")
-    torch.backends.fp32_precision = "ieee"
-    torch.backends.cuda.matmul.fp32_precision = "ieee"
-    torch.backends.cudnn.fp32_precision = "ieee"
-    torch.backends.cudnn.conv.fp32_precision = "ieee"
-    matmul = torch.backends.cuda.matmul.fp32_precision
-    conv = torch.backends.cudnn.conv.fp32_precision
-    if matmul != "ieee" or conv != "ieee":
-        raise RuntimeError("Не удалось отключить TF32 для матричных операций и свёрток")
-    print(f"FP32 · matmul = {matmul}, cuDNN conv = {conv} (TF32 отключён)")
-
-
 def diagnose(request: str, batch_size: int) -> None:
     print(f"Python {platform.python_version()} · {platform.platform()} · {platform.machine()}")
     check_imports()
     import torch
 
+    configure_fp32(torch)
+    print("FP32 · matmul = ieee, cuDNN conv = ieee (TF32 отключён)")
+    check_matrix("cpu", batch_size)
+    if request == "cpu":
+        print("Выбрано устройство: cpu (режим cpu)")
+        print("Вычисления на CUDA не проверялись.")
+        return
+
     print(f"CUDA сборки PyTorch: {torch.version.cuda or 'CPU-сборка'}")
     if torch.version.cuda and sys.platform == "win32":
         print(f"CUDA Runtime: {runtime_version(torch)}")
-    configure_fp32(torch)
-    check_matrix("cpu", batch_size)
 
     available = torch.cuda.is_available()
     print(f"CUDA доступна по данным PyTorch: {'да' if available else 'нет'}")

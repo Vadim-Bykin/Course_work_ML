@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from clip_lab.runtime import select_device
 from scripts import check_environment as env
 
 
@@ -38,12 +39,12 @@ def test_installed_versions() -> None:
     [("auto", True, "cuda"), ("auto", False, "cpu"), ("cpu", True, "cpu"), ("cuda", True, "cuda")],
 )
 def test_device_choice(request_mode: str, available: bool, expected: str) -> None:
-    assert env.select_device(request_mode, available) == expected
+    assert select_device(request_mode, available) == expected
 
 
 def test_explicit_cuda_cannot_fall_back() -> None:
     with pytest.raises(RuntimeError, match="CUDA запрошена явно"):
-        env.select_device("cuda", False)
+        select_device("cuda", False)
 
 
 def test_failed_cuda_operation(
@@ -85,3 +86,22 @@ def test_wrong_product_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Нет доступной CUDA")
 def test_cuda() -> None:
     env.check_matrix("cuda:0", 32)
+
+
+def test_cpu_without_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("Явный CPU обратился к CUDA")
+
+    monkeypatch.setattr(env, "runtime_version", forbidden)
+    monkeypatch.setattr(env.ctypes, "WinDLL", forbidden, raising=False)
+    for name in (
+        "is_available",
+        "get_arch_list",
+        "device_count",
+        "get_device_properties",
+        "current_device",
+        "get_device_name",
+        "synchronize",
+    ):
+        monkeypatch.setattr(torch.cuda, name, forbidden)
+    env.diagnose("cpu", 2)

@@ -1,9 +1,6 @@
 """Подготовка локальных датасетов без сети и зависимостей от CLIP."""
 
 from .base import DatasetAdapter, DatasetError, DatasetSpec, ImageSample, SourceRecord, read_lock
-from .bloodmnist import BloodMnistAdapter
-from .cifar10 import Cifar10Adapter
-from .eurosat import EuroSatAdapter
 from .prepare import prepare_dataset
 from .splits import PublishedLists
 from .storage import (
@@ -36,3 +33,20 @@ __all__ = [
     "validate_dataset",
     "verify_lock",
 ]
+
+
+def __getattr__(name: str) -> type[DatasetAdapter]:
+    """Адаптеры читают lock при определении класса. Загружаем их по запросу."""
+    if name == "BloodMnistAdapter":
+        from .bloodmnist import BloodMnistAdapter
+
+        return BloodMnistAdapter
+    if name == "Cifar10Adapter":
+        from .cifar10 import Cifar10Adapter
+
+        return Cifar10Adapter
+    if name == "EuroSatAdapter":
+        from .eurosat import EuroSatAdapter
+
+        return EuroSatAdapter
+    raise AttributeError(name)
