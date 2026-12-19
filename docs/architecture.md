@@ -45,7 +45,7 @@ flowchart TD
 
 ## Модули и границы ответственности
 
-Таблица описывает границы модулей. На Э2.2 реализован [пакет данных](datasets.md) `clip_lab.datasets`. [Проект Э3.2](clip_features.md#архитектура) закрепляет согласованные границы `runtime`, `clip_encoder`, `feature_store`, `experiments` и `artifacts`. На Э3.3.1 реализованы [runtime](../clip_lab/runtime.py) и [clip_encoder](../clip_lab/clip_encoder/__init__.py). Оба скрипта Э1 используют пакет. Импорт ImageSample не загружает адаптеры. Хранилище, измерения, пилот и интерфейс остаются в плане.
+Таблица описывает границы модулей. На Э2.2 реализован [пакет данных](datasets.md) `clip_lab.datasets`. [Проект Э3.2](clip_features.md#архитектура) закрепляет согласованные границы `runtime`, `clip_encoder`, `feature_store`, `experiments` и `artifacts`. На Э3.3.1 реализованы [runtime](../clip_lab/runtime.py) и [clip_encoder](../clip_lab/clip_encoder/__init__.py). Оба скрипта Э1 используют пакет. Импорт ImageSample не загружает адаптеры. На Э3.3.2 реализовано [хранилище](clip_features.md#реализация-э332). Сведения о завершении запуска передаёт вызывающая сторона. Менеджер отчётов, измерения, пилот и интерфейс остаются в плане.
 
 | Модуль | Вход → выход | Ответственность |
 |---|---|---|
