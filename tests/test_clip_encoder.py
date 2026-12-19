@@ -271,6 +271,26 @@ def test_stream_errors(session: ClipSession) -> None:
         session.encode_images([])
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+def test_reused_rgb_buffer(session: ClipSession, readonly: bool) -> None:
+    buffer = np.empty((2, 4, 3), dtype=np.uint8)
+    view = buffer.view()
+    view.flags.writeable = not readonly
+
+    def frames():
+        for i in range(1, 5):
+            buffer.fill(i)
+            yield ImageSample(str(i), view)
+
+    stream = session.iter_image_batches(frames(), 3)
+    assert next(stream).ids == ("1", "2", "3")
+    assert buffer[0, 0, 0] == 3
+    assert [row[0] for row in session._model.pixels] == [1, 2, 3]
+    assert next(stream).ids == ("4",)
+    assert session._model.pixels == [bytes([i]) * buffer.size for i in range(1, 5)]
+    assert list(stream) == []
+
+
 def test_memmap(session: ClipSession, tmp_path: Path) -> None:
     array = np.arange(60, dtype=np.uint8).reshape(4, 5, 3)
     path = tmp_path / "rgb.npy"
@@ -355,6 +375,33 @@ def test_cosine() -> None:
             check_cosine(torch.tensor([value]))
 
 
+@pytest.mark.parametrize(("atol", "ok"), [(None, None), (1.0, True), (0.5, False)])
+def test_numeric_gate(atol: float | None, ok: bool | None) -> None:
+    scores = torch.tensor([[0.0, 0.5]])
+    check = compare_scores(
+        scores, scores - 1, ("i",), ("a", "b"), ("single", "cpu", 1), ("batch", "cpu", 2), atol=atol
+    )
+    assert check["rank_match"] and check["max"] == 1
+    assert check["numeric_ok"] is ok
+    assert check["acceptance_eligible"] is (ok is True)
+
+
+def test_auxiliary_delta() -> None:
+    values = dict.fromkeys(
+        ("image", "text", "visual", "textual", "cosine", "logits"), torch.zeros(1, 1)
+    )
+    result = _compare(
+        values,
+        {**values, "visual": torch.ones(1, 1)},
+        ("i",),
+        ("t",),
+        ("single", "cpu", 1),
+        ("batch", "cpu", 3),
+    )
+    assert result["visual"]["numeric_ok"] is None
+    assert result["numeric_ok"] and result["acceptance_eligible"]
+
+
 def test_orders() -> None:
     old = torch.zeros((2, 3), dtype=torch.float64)
     new = old.clone()
@@ -410,28 +457,100 @@ def test_common_ids() -> None:
         align_ids(ids, ids[1:])
 
 
+def _verify_batches(
+    reference: clip.InputSnapshot, actual: list[clip.InputSnapshot], mode: str, size: int
+) -> None:
+    """Сверить входы до выравнивания результатов. В каждом пакете своя ширина текста."""
+    if mode == "joint":
+        (joint,) = actual
+        reference.verify(joint)
+        return
+    step = -1 if mode == "reverse" else 1
+    expected = []
+    for ids, keys in (
+        (reference.images, ("pixel_values",)),
+        (reference.texts, ("input_ids", "attention_mask")),
+    ):
+        order = list(range(len(ids)))[::step]
+        for offset in range(0, len(ids), size):
+            indices = order[offset : offset + size]
+            batch_ids = tuple(ids[i] for i in indices)
+            values = {k: reference.tensors[k][indices] for k in keys}
+            if "pixel_values" in values:
+                expected.append(clip.InputSnapshot(batch_ids, (), values))
+            else:
+                width = int(values["attention_mask"].sum(1).max())
+                expected.append(
+                    clip.InputSnapshot(
+                        (), batch_ids, {key: t[:, :width] for key, t in values.items()}
+                    )
+                )
+    for left, right in zip(expected, actual, strict=True):
+        left.verify(right)
+
+
+def _verify_devices(cpu: dict, cuda: dict) -> None:
+    assert cpu.keys() == cuda.keys()
+    for mode in cpu:
+        for left, right in zip(cpu[mode], cuda[mode], strict=True):
+            left.verify(right)
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "input_ids", "attention_mask"])
+def test_mixed_input_change(key: str) -> None:
+    values = {
+        "pixel_values": torch.ones(2, 3, 2, 2),
+        "input_ids": torch.tensor([[1, 2, 3], [1, 3, 3]]),
+        "attention_mask": torch.tensor([[1, 1, 1], [1, 1, 0]]),
+    }
+    reference = clip.InputSnapshot.capture(("r", "c"), ("a", "b"), values)
+
+    def capture():
+        return [
+            clip.InputSnapshot.capture(
+                reference.images, (), {"pixel_values": values["pixel_values"]}
+            ),
+            clip.InputSnapshot.capture(
+                (), reference.texts, {k: v for k, v in values.items() if k != "pixel_values"}
+            ),
+        ]
+
+    cpu = capture()
+    _verify_batches(reference, cpu, "batch", 3)
+    values[key].view(-1)[-1] = 0 if key != "attention_mask" else 1
+    cuda = capture()
+    with pytest.raises(ValueError, match=key):
+        _verify_devices({"batch": cpu}, {"batch": cuda})
+    with pytest.raises(ValueError, match=key):
+        _verify_batches(reference, cuda, "batch", 3)
+
+
 def _separate(
     session: ClipSession,
     images: list[ImageSample],
     texts: list[TextInput],
     size: int,
-    reference: dict,
+    snapshots: list[clip.InputSnapshot],
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict:
     """Снять реальные входы и проекции раздельных ветвей без повторного вызова."""
     model = session._model
     raw = {"image": [], "text": []}
-    pixels = []
-    tokens = []
+    ids = tuple(i.sample_id for i in images)
+    tids = tuple(t.text_id for t in texts)
 
     def capture(kind, method):
         def call(**kw):
             assert kw["return_dict"] is True
-            if kind == "image":
-                pixels.append(kw["pixel_values"].cpu())
-            else:
-                for row, mask in zip(kw["input_ids"], kw["attention_mask"], strict=True):
-                    tokens.append(row[mask.bool()].tolist())
+            start = len(raw[kind]) * size
+            span = slice(start, start + size)
+            snapshots.append(
+                clip.InputSnapshot.capture(
+                    ids[span] if kind == "image" else (),
+                    tids[span] if kind == "text" else (),
+                    {k: v for k, v in kw.items() if k != "return_dict"},
+                )
+            )
             result = method(**kw)
             raw[kind].append(result.pooler_output.cpu())
             return result
@@ -456,11 +575,6 @@ def _separate(
         assert [len(b.ids) for b in batches] == [
             len(expected[j : j + size]) for j in range(0, len(expected), size)
         ]
-    assert torch.equal(torch.cat(pixels), reference["pixel_values"])
-    assert tokens == [
-        row[mask.bool()].tolist()
-        for row, mask in zip(reference["input_ids"], reference["attention_mask"], strict=True)
-    ]
     image = torch.from_numpy(np.concatenate([b.vectors for b in ib])).to(session.device)
     text = torch.from_numpy(np.concatenate([b.vectors for b in tb])).to(session.device)
     cosine = image @ text.T
@@ -498,10 +612,257 @@ def _compare(
             if key == "logits" and before[0] == "joint":
                 limit, relative = ATOL, RTOL
         result[key] = deviation(right[key], left[key], limit, relative)
-        if result[key]["numeric_ok"] is False:
+        if limit is not None and result[key]["numeric_ok"] is not True:
             result["numeric_ok"] = result["acceptance_eligible"] = False
     result.update(before=before, after=after)
     return result
+
+
+_COPIES = frozenset({"c", "r"})
+_DEVICES = ("cpu", "cuda:0")
+_SIZES = {"single": 1, "batch": 3, "joint": 5, "separate": 5, "reverse": 3}
+_PAIRS = (
+    ("single", "batch"),
+    ("joint", "separate"),
+    ("batch", "reverse"),
+    ("single", "reverse"),
+    ("single", "separate"),
+)
+
+
+def _check_fixture(images: list[ImageSample]) -> None:
+    rgb = {item.sample_id: item.image for item in images}
+    assert len(rgb) == len(images) and _COPIES <= rgb.keys()
+    left, right = rgb["c"], rgb["r"]
+    assert left.dtype == right.dtype == np.uint8
+    assert left.shape == right.shape and left.ndim == 3 and left.shape[-1] == 3
+    assert left.tobytes() == right.tobytes(), "Копии RGB различаются"
+
+
+def _copy_evidence(images: list[ImageSample], traces: dict) -> frozenset[str]:
+    """Допуск относится только к этой фикстуре после полной сверки P3-09."""
+    _check_fixture(images)
+    ids = tuple(item.sample_id for item in images)
+    assert set(traces) == set(_DEVICES)
+    for modes in traces.values():
+        assert modes.keys() == _SIZES.keys()
+        for mode, trace in modes.items():
+            rows = {}
+            for batch in trace:
+                if batch.images:
+                    for key, row in zip(batch.images, batch.tensors["pixel_values"], strict=True):
+                        assert key not in rows
+                        rows[key] = row
+            assert tuple(rows) == (ids[::-1] if mode == "reverse" else ids)
+            assert rows["r"].dtype == rows["c"].dtype == torch.float32
+            assert torch.equal(rows["r"], rows["c"]), f"Разные pixel_values копий в {mode}"
+    return _COPIES
+
+
+def _check_plan(checks: list[dict]) -> None:
+    """Убедиться в наличии каждого сравнения, включая обе матрицы логитов."""
+    expected = []
+    for device in _DEVICES:
+        for old, new in (("image", "manual"), ("text", "manual"), *_PAIRS):
+            expected.append(
+                (
+                    (old, device, _SIZES.get(old, _SIZES["joint"])),
+                    (new, device, _SIZES.get(new, _SIZES["joint"])),
+                )
+            )
+    for mode, size in _SIZES.items():
+        expected.append(((mode, "cpu", size), (mode, "cuda:0", size)))
+    assert [(c["before"], c["after"]) for c in checks] == expected, "Неполный план I1"
+
+
+def _scores(runs: dict, descriptor: tuple) -> torch.Tensor:
+    mode, device, _ = descriptor
+    joint = {"image": "logits", "text": "text_logits", "manual": "manual_logits"}
+    if mode in joint:
+        return runs[device]["joint"][joint[mode]]
+    return runs[device][mode]["cosine"]
+
+
+def _mixed_decision(
+    check: dict,
+    left: torch.Tensor,
+    right: torch.Tensor,
+    ids: tuple,
+    tids: tuple,
+    evidence: frozenset[str],
+) -> dict:
+    """Только смешанная синтетическая I1. Строгий отчёт остаётся без изменений."""
+    before, after = check["before"], check["after"]
+    # Сверяем запись с исходными матрицами, включая все пары, позиции и разрывы.
+    logits = after[0] == "manual"
+    expected = compare_scores(
+        left,
+        right,
+        ids,
+        tids,
+        before,
+        after,
+        atol=ATOL,
+        rtol=RTOL if logits or before[1] != after[1] else 0,
+    )
+    for field in ("max", "at", "rank_match", "has_inversions", "inversions", "ranks"):
+        assert check[field] == expected[field], f"Несогласованная диагностика I1: {field}"
+    # Независимо от списка инверсий ни один третий кандидат не может сменить место.
+    only_copy_positions = True
+    for axis, queries, candidates in (("image", ids, tids), ("text", tids, ids)):
+        for i, key in enumerate(queries):
+            orders = check["ranks"][axis][key]["orders"]
+            for j, matrix in enumerate((left, right)):
+                row = (matrix if axis == "image" else matrix.T)[i].tolist()
+                order = sorted(zip(candidates, row, strict=True), key=lambda p: (-p[1], p[0]))
+                assert orders[j] == [x for x, _ in order]
+            if orders[0] != orders[1]:
+                changed = {a for a, b in zip(*orders, strict=True) if a != b}
+                only_copy_positions &= axis == "text" and changed == _COPIES
+
+    numeric = check["numeric_ok"] is True and expected["numeric_ok"] is True
+    if not logits and before[1] == after[1]:
+        mandatory = ["image", "text"]
+        if before[0] == "joint":
+            mandatory.append("logits")
+        numeric = numeric and all(check[k]["numeric_ok"] is True for k in mandatory)
+    strict = check["acceptance_eligible"]
+    assert strict is (check["numeric_ok"] is True and check["rank_match"])
+    inversions = check["inversions"]
+    copies = (
+        bool(inversions)
+        and only_copy_positions
+        and evidence == _COPIES
+        and all(
+            inv["axis"] == "text" and inv["query"] in tids and frozenset(inv["ids"]) == evidence
+            for inv in inversions
+        )
+    )
+    accepted = numeric and (strict or copies)
+    reason = "Строгая проверка пройдена" if strict else "Отказ по P3-05"
+    if not numeric:
+        reason = "Обязательная численная проверка не пройдена"
+    elif copies:
+        reason = "Только перестановки доказанных RGB-копий в смешанной I1"
+    return dict(
+        numeric_ok=check["numeric_ok"],
+        rank_match=check["rank_match"],
+        has_inversions=check["has_inversions"],
+        duplicate_only_inversions=copies,
+        strict_acceptance_eligible=strict,
+        acceptance_eligible=accepted,
+        reason=reason,
+    )
+
+
+def _tiny_copies():
+    rgb = np.zeros((2, 2, 3), dtype=np.uint8)
+    images = [ImageSample(i, rgb.copy()) for i in ("r", "c", "x")]
+    traces = {}
+    for device in _DEVICES:
+        traces[device] = {}
+        for mode, size in _SIZES.items():
+            items = images[::-1] if mode == "reverse" else images
+            batches = []
+            for offset in range(0, len(items), size):
+                ids = tuple(item.sample_id for item in items[offset : offset + size])
+                batches.append(
+                    clip.InputSnapshot.capture(
+                        ids, (), {"pixel_values": torch.ones(len(ids), 3, 2, 2)}
+                    )
+                )
+            traces[device][mode] = batches
+    return images, traces
+
+
+@pytest.mark.parametrize("fault", ["rgb", "shape", "dtype", "pixel", "missing", "order"])
+def test_copy_evidence(fault: str) -> None:
+    images, traces = _tiny_copies()
+    trace = traces["cuda:0"]
+    if fault == "rgb":
+        images[0].image[0, 0, 0] = 1
+    elif fault == "shape":
+        images[0] = ImageSample("r", images[0].image.reshape(1, 4, 3))
+    elif fault == "dtype":
+        images[0] = ImageSample("r", images[0].image.view(np.int8))
+    elif fault == "pixel":
+        trace["reverse"][0].tensors["pixel_values"][1, 0, 0, 0] = 0
+    elif fault == "missing":
+        del trace["joint"]
+    else:
+        trace["single"].reverse()
+    with pytest.raises(AssertionError):
+        _copy_evidence(images, traces)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "copy",
+        "exact",
+        "ordinary",
+        "other",
+        "texts",
+        "missing",
+        "no_threshold",
+        "exceeded",
+        "tie_order",
+        "missing_pair",
+        "incomplete",
+    ],
+)
+def test_mixed_policy(scenario: str) -> None:
+    images, traces = _tiny_copies()
+    evidence = _copy_evidence(images, traces)
+    ids, tids = ("r", "c", "x"), ("a", "b")
+    left = torch.tensor([[0.5, 0.2], [0.5, 0.2], [0.1, 0.1]])
+    right = left.clone()
+    right[0, 0] += 1e-6
+    atol = ATOL
+    if scenario == "copy":
+        left[1, 0] += 1e-6
+        right[1, 0] -= 1e-6
+    if scenario == "ordinary":
+        right = left.clone()
+    elif scenario == "other":
+        left[2, 0] = right[2, 0] = 0.5000005
+    elif scenario == "texts":
+        right[2, 1] += 1e-6
+    elif scenario == "missing":
+        evidence = frozenset()
+    elif scenario == "no_threshold":
+        atol = None
+    elif scenario == "exceeded":
+        right[0, 0] += 0.01
+    before, after = ("image", "cpu", 3), ("manual", "cpu", 3)
+    check = compare_scores(left, right, ids, tids, before, after, atol=atol, rtol=RTOL)
+    check.update(before=before, after=after)
+    if scenario in ("other", "texts"):
+        assert any(set(inv["ids"]) == _COPIES for inv in check["inversions"])
+        assert any(set(inv["ids"]) != _COPIES for inv in check["inversions"])
+    if scenario == "tie_order":
+        check["ranks"]["text"]["a"]["orders"][0][:2] = ["r", "c"]
+    elif scenario == "missing_pair":
+        check["inversions"].clear()
+    elif scenario == "incomplete":
+        with pytest.raises(AssertionError, match="план"):
+            _check_plan([check])
+        return
+    if scenario in ("tie_order", "missing_pair"):
+        with pytest.raises(AssertionError, match="диагностика"):
+            _mixed_decision(check, left, right, ids, tids, evidence)
+        return
+    decision = _mixed_decision(check, left, right, ids, tids, evidence)
+    assert decision["acceptance_eligible"] is (scenario in ("copy", "exact", "ordinary"))
+    assert decision["strict_acceptance_eligible"] is (scenario == "ordinary")
+    assert check["acceptance_eligible"] is (scenario == "ordinary")
+    if scenario in ("copy", "exact"):
+        assert decision["duplicate_only_inversions"] and decision["has_inversions"]
+        assert not decision["rank_match"] and decision["numeric_ok"]
+    elif scenario == "ordinary":
+        assert not decision["duplicate_only_inversions"]
+    elif scenario == "no_threshold":
+        assert decision["numeric_ok"] is None
 
 
 @pytest.mark.clip_integration
@@ -526,11 +887,13 @@ def test_mixed_clip(monkeypatch: pytest.MonkeyPatch) -> None:
     texts = [TextInput(str(i), s) for i, s in enumerate([*clip.TEXTS, "white"])]
     ids = tuple(i.sample_id for i in images)
     tids = tuple(t.text_id for t in texts)
-    sizes = {"single": 1, "batch": 3, "joint": 5, "separate": 5, "reverse": 3}
+    _check_fixture(images)
+    sizes = _SIZES
     checks = []
     runs = {}
+    traces = {}
     hashes = []
-    for device in ("cpu", "cuda:0"):
+    for device in _DEVICES:
         with monkeypatch.context() as patch:
             if device == "cpu":
                 for name in (
@@ -551,11 +914,27 @@ def test_mixed_clip(monkeypatch: pytest.MonkeyPatch) -> None:
                     truncation=False,
                     return_tensors="pt",
                 )
-                results = {"joint": clip.forward(session, inputs, ids, tids, checks=checks)}
+                reference = clip.InputSnapshot.capture(ids, tids, inputs)
+                trace = {mode: [] for mode in sizes}
+                traces[device] = trace
+                results = {
+                    "joint": clip.forward(
+                        session, inputs, ids, tids, checks=checks, snapshots=trace["joint"]
+                    )
+                }
+                _verify_batches(reference, trace["joint"], "joint", sizes["joint"])
                 for mode in ("single", "separate", "batch"):
-                    results[mode] = _separate(session, images, texts, sizes[mode], inputs, patch)
-                reversed_inputs = {k: v.flip(0) for k, v in inputs.items()}
-                reverse = _separate(session, images[::-1], texts[::-1], 3, reversed_inputs, patch)
+                    results[mode] = _separate(
+                        session, images, texts, sizes[mode], trace[mode], patch
+                    )
+                    _verify_batches(reference, trace[mode], mode, sizes[mode])
+                reverse = _separate(
+                    session, images[::-1], texts[::-1], sizes["reverse"], trace["reverse"], patch
+                )
+                _verify_batches(reference, trace["reverse"], "reverse", sizes["reverse"])
+                if device == "cuda:0":
+                    _verify_devices(traces["cpu"], trace)
+                print("Входы проверены", device, {mode: len(v) for mode, v in trace.items()})
                 ri = align_ids(ids[::-1], ids)
                 rt = align_ids(tids[::-1], tids)
                 results["reverse"] = {
@@ -583,13 +962,7 @@ def test_mixed_clip(monkeypatch: pytest.MonkeyPatch) -> None:
                 ),
             )
             print("SCORES", json.dumps([device, mode, values["cosine"].tolist()]))
-        for old, new in (
-            ("single", "batch"),
-            ("joint", "separate"),
-            ("batch", "reverse"),
-            ("single", "reverse"),
-            ("single", "separate"),
-        ):
+        for old, new in _PAIRS:
             checks.append(
                 _compare(
                     results[old],
@@ -600,7 +973,7 @@ def test_mixed_clip(monkeypatch: pytest.MonkeyPatch) -> None:
                     (new, device, sizes[new]),
                 )
             )
-    assert hashes[0] == hashes[1]
+    assert hashes[0] and hashes[0] == hashes[1]
     for mode, size in sizes.items():
         checks.append(
             _compare(
@@ -614,9 +987,16 @@ def test_mixed_clip(monkeypatch: pytest.MonkeyPatch) -> None:
         )
     for check in checks:
         print("CHECK", json.dumps(check))
-    failures = [
-        (c["before"], c["after"], len(c["inversions"]))
-        for c in checks
-        if not c["acceptance_eligible"]
-    ]
-    assert not failures, f"Нарушен допуск или порядок P3-05: {failures}"
+    _check_plan(checks)
+    evidence = _copy_evidence(images, traces)
+    decisions = []
+    for check in checks:
+        before, after = check["before"], check["after"]
+        decision = _mixed_decision(
+            check, _scores(runs, before), _scores(runs, after), ids, tids, evidence
+        )
+        decisions.append(decision)
+        print("I1", json.dumps(dict(before=before, after=after, **decision), ensure_ascii=False))
+    print("Строгий допуск", all(d["strict_acceptance_eligible"] for d in decisions))
+    print("Итоговый допуск I1", all(d["acceptance_eligible"] for d in decisions))
+    assert all(d["acceptance_eligible"] for d in decisions), "Нарушен допуск P3-05"

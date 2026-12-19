@@ -153,7 +153,7 @@ def compare_scores(
         rank_match=not inversions,
         has_inversions=bool(inversions),
         inversions=inversions,
-        acceptance_eligible=result["numeric_ok"] is not False and not inversions,
+        acceptance_eligible=result["numeric_ok"] is True and not inversions,
     )
 
 

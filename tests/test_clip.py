@@ -140,3 +140,40 @@ def test_cli_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert clip.main() == 1
     with pytest.raises(RuntimeError, match="сравнения"):
         clip.run("cpu", True, cache=tmp_path)
+
+
+def _inputs() -> dict[str, torch.Tensor]:
+    return dict(
+        pixel_values=torch.zeros(1, 3, 2, 2),
+        input_ids=torch.tensor([[1, 2], [1, 1]]),
+        attention_mask=torch.tensor([[1, 1], [1, 0]]),
+    )
+
+
+@pytest.mark.parametrize("field", ["pixel_values", "input_ids", "attention_mask"])
+def test_input_change_before_comparison(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    inputs = _inputs()
+
+    def diagnose(request, cache):
+        if request == "cuda:0":
+            inputs[field].view(-1)[0] += 1
+        return torch.zeros(1, 3), clip.InputSnapshot.capture(("i",), ("a", "b"), inputs)
+
+    monkeypatch.setattr(clip, "_diagnose", diagnose)
+    monkeypatch.setattr(clip, "resolve_device", lambda *_: "cuda:0")
+    with pytest.raises(ValueError, match=field):
+        clip.run("cuda", compare_cpu=True)
+
+
+def test_input_metadata() -> None:
+    inputs = _inputs()
+    expected = clip.InputSnapshot.capture(("i",), ("a", "b"), inputs)
+    with pytest.raises(ValueError, match="ID"):
+        expected.verify(clip.InputSnapshot.capture(("i",), ("b", "a"), inputs))
+    for value in (inputs["input_ids"].int(), inputs["input_ids"].reshape(2, 1, 2)):
+        changed = {**inputs, "input_ids": value}
+        with pytest.raises(ValueError, match="input_ids"):
+            expected.verify(clip.InputSnapshot.capture(("i",), ("a", "b"), changed))
+    del inputs["attention_mask"]
+    with pytest.raises(ValueError, match="комплект"):
+        clip.InputSnapshot.capture(("i",), ("a", "b"), inputs)

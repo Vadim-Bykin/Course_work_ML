@@ -37,18 +37,34 @@ def _valid_string(value: str) -> bool:
     )
 
 
+def _rgb(item: ImageSample, row: int) -> NDArray[np.uint8]:
+    if not isinstance(item, ImageSample):
+        raise ValueError(f"Строка {row}: ожидается ImageSample")
+    if not _valid_string(item.sample_id):
+        raise ValueError(f"Строка {row}: неверный ID")
+    image = item.image
+    if (
+        not isinstance(image, np.ndarray)
+        or image.dtype != np.uint8
+        or image.ndim != 3
+        or image.shape[-1] != 3
+        or min(image.shape) < 1
+    ):
+        raise ValueError(f"Строка {row}, ID {item.sample_id}: ожидается RGB uint8 HWC")
+    return image
+
+
+def _snapshots(source: Iterable[ImageSample]) -> Iterator[ImageSample]:
+    # До следующего next(): даже read-only вид может ссылаться на общий буфер.
+    for row, item in enumerate(source, 1):
+        image = np.array(_rgb(item, row), copy=True, order="C")
+        yield ImageSample(item.sample_id, image)
+
+
 def _images(processor: Any, items: Sequence[ImageSample], start: int) -> dict[str, torch.Tensor]:
     images = []
     for i, item in enumerate(items, start):
-        image = item.image
-        if (
-            not isinstance(image, np.ndarray)
-            or image.dtype != np.uint8
-            or image.ndim != 3
-            or image.shape[-1] != 3
-            or min(image.shape) < 1
-        ):
-            raise ValueError(f"Строка {i}, ID {item.sample_id}: ожидается RGB uint8 HWC")
+        image = _rgb(item, i)
         if not image.flags.writeable or not image.flags.c_contiguous or min(image.strides) < 0:
             image = image.copy(order="C")
         images.append(image)
@@ -222,7 +238,7 @@ class ClipSession:
     def iter_image_batches(
         self, source: Iterable[ImageSample], batch_size: int
     ) -> Iterator[EmbeddingBatch]:
-        return self._iterate(source, batch_size, ImageSample)
+        return self._iterate(_snapshots(source), batch_size, ImageSample)
 
     def iter_text_batches(
         self, source: Iterable[TextInput], batch_size: int

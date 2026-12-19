@@ -3,6 +3,7 @@
 import argparse
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -34,6 +35,50 @@ TEXTS = [
 ]
 
 
+@dataclass(frozen=True)
+class InputSnapshot:
+    """Независимая копия синтетического пакета непосредственно перед вызовом CLIP."""
+
+    images: tuple[str, ...]
+    texts: tuple[str, ...]
+    tensors: dict[str, torch.Tensor]
+
+    @classmethod
+    def capture(
+        cls, images: tuple[str, ...], texts: tuple[str, ...], inputs: dict[str, torch.Tensor]
+    ) -> "InputSnapshot":
+        rows = {}
+        if images:
+            rows["pixel_values"] = len(images)
+        if texts:
+            rows.update(input_ids=len(texts), attention_mask=len(texts))
+        if not rows or rows.keys() != inputs.keys():
+            raise ValueError("Неверный комплект входов CLIP")
+        if any(len(set(ids)) != len(ids) for ids in (images, texts)):
+            raise ValueError("Повторный ID на входе CLIP")
+        tensors = {}
+        for name, n in rows.items():
+            value = inputs[name]
+            if value.ndim == 0 or value.size(0) != n:
+                raise ValueError(f"Число строк {name} не совпадает с ID")
+            tensors[name] = value.detach().to("cpu", copy=True)
+        return cls(images, texts, tensors)
+
+    def verify(self, actual: "InputSnapshot") -> None:
+        if self.images != actual.images or self.texts != actual.texts:
+            raise ValueError("Различаются состав или порядок ID на входе CLIP")
+        if self.tensors.keys() != actual.tensors.keys():
+            raise ValueError("Различаются ключи входов CLIP")
+        for key, expected in self.tensors.items():
+            value = actual.tensors[key]
+            if (
+                value.shape != expected.shape
+                or value.dtype != expected.dtype
+                or not torch.equal(value, expected)
+            ):
+                raise ValueError(f"Различаются входы CLIP: {key}")
+
+
 def circle() -> Image.Image:
     image = Image.new("RGB", (320, 256), "white")
     ImageDraw.Draw(image).ellipse((80, 48, 239, 207), fill="red")
@@ -56,6 +101,7 @@ def forward(
     texts: tuple[str, ...],
     *,
     checks: list[dict],
+    snapshots: list[InputSnapshot],
 ) -> dict[str, torch.Tensor]:
     """Независимый совместный проход Э1.2 для синтетических входов."""
     with session._active():
@@ -63,6 +109,7 @@ def forward(
         batch = {key: value.to(device) for key, value in inputs.items()}
         for tensor in batch.values():
             check_tensor(tensor, device)
+        snapshots.append(InputSnapshot.capture(images, texts, batch))
         output = session._model(**batch, return_dict=True)
         visual = output.vision_model_output.pooler_output
         textual = output.text_model_output.pooler_output
@@ -108,11 +155,13 @@ def forward(
                 cosine=native,
                 manual=cosine,
                 logits=output.logits_per_image,
+                text_logits=output.logits_per_text.T,
+                manual_logits=manual,
             ).items()
         }
 
 
-def _diagnose(request: str, cache: Path) -> torch.Tensor:
+def _diagnose(request: str, cache: Path) -> tuple[torch.Tensor, InputSnapshot]:
     spec = ModelSpec.pinned()
     with open_encoder(spec, cache / spec.revision, request) as session:
         print(f"{spec.model_id} @ {spec.revision} · SHA-256 проверены")
@@ -130,7 +179,10 @@ def _diagnose(request: str, cache: Path) -> torch.Tensor:
         ):
             raise ValueError("Неверные входы Э1.2")
         checks = []
-        result = forward(session, inputs, ("circle",), tuple(TEXTS), checks=checks)
+        snapshots = []
+        result = forward(
+            session, inputs, ("circle",), tuple(TEXTS), checks=checks, snapshots=snapshots
+        )
         if not all(c["acceptance_eligible"] for c in checks):
             raise AssertionError("Расхождение логитов или рангов")
         for description, score, logit in zip(
@@ -138,7 +190,7 @@ def _diagnose(request: str, cache: Path) -> torch.Tensor:
         ):
             print(f"{description} · cos = {score.item():.10f} · logit = {logit.item():.10f}")
     print(f"SHA-256 параметров до и после совпал: {session.final_hash}")
-    return result["manual"]
+    return result["manual"], snapshots[0]
 
 
 def run(request: str, compare_cpu: bool = False, cache: Path = CACHE) -> None:
@@ -147,9 +199,11 @@ def run(request: str, compare_cpu: bool = False, cache: Path = CACHE) -> None:
         raise RuntimeError("Для сравнения CPU и CUDA требуется доступная CUDA")
     os.environ["HF_HOME"] = str(cache)
     if compare_cpu:
-        reference = _diagnose("cpu", cache)
-    result = _diagnose(target, cache)
+        reference, expected = _diagnose("cpu", cache)
+    result, actual = _diagnose(target, cache)
     if compare_cpu:
+        expected.verify(actual)
+        print("Входы CPU и CUDA совпали точно, включая ID, типы и порядок")
         check = compare_scores(
             reference,
             result,
