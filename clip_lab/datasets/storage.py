@@ -10,9 +10,6 @@ import numpy as np
 
 from . import audit, splits
 from .base import ID_SCHEMA, PARTS, DatasetSpec, ImageSample, canonical, fingerprint, require
-from .bloodmnist import BloodMnistAdapter
-from .cifar10 import Cifar10Adapter
-from .eurosat import EuroSatAdapter
 from .integrity import diagnostic, file_hash, rgb_hash
 
 SCHEMA = 1
@@ -322,6 +319,10 @@ def build_lock(
 ) -> dict:
     """Создаёт кандидата для ревью в памяти. Запись в Git не выполняется."""
     if expected is None:
+        from .bloodmnist import BloodMnistAdapter
+        from .cifar10 import Cifar10Adapter
+        from .eurosat import EuroSatAdapter
+
         expected = {
             cls.spec.dataset_id: cls.spec
             for cls in (Cifar10Adapter, EuroSatAdapter, BloodMnistAdapter)
