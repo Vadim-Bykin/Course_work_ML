@@ -8,7 +8,7 @@ import weakref
 from ctypes import wintypes
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -376,6 +376,8 @@ def test_failed_boundary(stage):
 
 @pytest.mark.parametrize("stage", ["internal", "worker"])
 def test_worker_failure_is_propagated(stage):
+    from clip_lab.artifacts.runs import classify_error
+
     main = threading.current_thread()
     error = windows_error() if stage == "internal" else RuntimeError("часы")
     ticks = iter((99, 100, 25_000_100, 25_000_101))
@@ -401,6 +403,7 @@ def test_worker_failure_is_propagated(stage):
     with pytest.raises(type(error)) as exc:
         m.measure(action, None, CPU, clock=clock, ram=ram)
     assert exc.value is error
+    assert classify_error(exc.value, "measure") == 5
     failure = m.failure_of(error)
     assert failure.issues[0].stage == stage
     row = failure.partial.row()
@@ -442,6 +445,62 @@ def test_clock_exception(position):
 
 
 FakeOOM = type("OutOfMemoryError", (RuntimeError,), {"__module__": "torch.cuda"})
+
+
+@pytest.mark.parametrize("ram_first", [True, False], ids=["ram-first", "operation-first"])
+@pytest.mark.parametrize(
+    "error_type, code",
+    [(KeyboardInterrupt, 130), (MemoryError, 4), (FakeOOM, 4), (RuntimeError, 5)],
+)
+def test_joint_failures(ram_first, error_type, code):
+    from clip_lab.artifacts.runs import classify_error
+
+    owner = threading.current_thread()
+    reading, release = threading.Event(), threading.Event()
+    ticks = iter((99, 100, 25_000_100, 25_000_101))
+    counter_error = windows_error()
+    operation_error = error_type("операция")
+
+    def clock():
+        if threading.current_thread() is not owner:
+            return 10_000_100
+        tick = next(ticks)
+        if tick == 25_000_100:  # t1 запрашивается после регистрации сбоя операции.
+            release.set()
+            assert sampler.done.wait(5)
+        return tick
+
+    def ram():
+        if threading.current_thread() is owner:
+            return 42
+        reading.set()
+        if not ram_first:
+            assert release.wait(5)
+        raise counter_error
+
+    def operation(_):
+        assert (sampler.done if ram_first else reading).wait(5)
+        raise operation_error
+
+    sampler = m._Sampler(clock, ram)
+    action = Mock(side_effect=operation)
+    with patch.object(m, "_Sampler", return_value=sampler), pytest.raises(error_type) as exc:
+        m.measure(action, None, CPU, clock=clock, ram=ram)
+    action.assert_called_once_with(None)
+    failure = m.failure_of(exc.value)
+    expected = [("internal", counter_error), ("operation", operation_error)]
+    assert [(i.stage, i.error) for i in failure.issues] == (
+        expected if ram_first else expected[::-1]
+    )
+    row = failure.partial.row()
+    assert row["ram_baseline"] == row["ram_final"] == 42
+    assert row["ram_errors"] == [dict(offset_ns=10_000_000, kind="internal", code=5)]
+    assert row["status"] == "failed" and row["speed"] is None
+    assert exc.value is operation_error
+    assert classify_error(exc.value, "measure") == code
+    others = [run_once(replace(CPU, number=n)).repeat for n in range(2, 11)]
+    with pytest.raises(ValueError, match="Сбой"):
+        m.summarize([failure.partial, *others])
 
 
 @pytest.mark.parametrize(
@@ -704,6 +763,118 @@ def test_clock_lost_during_api_failure():
     failure = m.failure_of(exc.value)
     assert [issue.error for issue in failure.issues] == [primary, secondary]
     assert failure.partial.row()["ram_errors"] == []
+
+
+@pytest.mark.parametrize("stage", ["stop", "start", "wait", "join"])
+def test_interrupted_cleanup(monkeypatch, stage):
+    from clip_lab.artifacts.runs import classify_error
+
+    before_start = stage == "start"
+    first = windows_error() if before_start else MemoryError("операция")
+    interrupt = KeyboardInterrupt(stage)
+    action = Mock(side_effect=first)
+    ram = Mock(side_effect=[first] if before_start else [20, 30])
+    clock = fake_clock()
+    sampler = m._Sampler(clock, ram)
+    stop, start, join = sampler.stop.set, sampler.start.set, sampler.thread.join
+    target, method = {
+        "stop": (sampler.stop, "set"),
+        "start": (sampler.start, "set"),
+        "wait": (sampler.done, "wait"),
+        "join": (sampler.thread, "join"),
+    }[stage]
+    original = getattr(target, method)
+    interrupted = False
+
+    def interrupt_once(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise interrupt
+        return original(*args, **kwargs)
+
+    # Попытка второго измерения из работника перед подтверждением завершения.
+    done = sampler.done.set
+    rejected = threading.Event()
+
+    def finish():
+        try:
+            if m.MEASUREMENT_WINDOW.locked():
+                run_once()
+        except RuntimeError as err:
+            if "занято" in str(err):
+                rejected.set()
+        finally:
+            done()
+
+    monkeypatch.setattr(target, method, interrupt_once)
+    monkeypatch.setattr(sampler.done, "set", finish)
+    try:
+        with (
+            patch.object(m, "_Sampler", return_value=sampler),
+            pytest.raises(KeyboardInterrupt) as exc,
+        ):
+            m.measure(action, None, CPU, clock=clock, ram=ram)
+        failure = m.failure_of(exc.value)
+        assert not sampler.thread.is_alive() and not m.MEASUREMENT_WINDOW.locked()
+        assert failure is not None
+        assert (
+            interrupted and exc.value is interrupt and classify_error(exc.value, "measure") == 130
+        )
+        assert rejected.is_set() and not workers()
+        assert sampler.stop.is_set() and sampler.start.is_set()
+        assert [i.stage for i in failure.issues] == [
+            "baseline" if before_start else "operation",
+            stage,
+        ]
+        assert [i.error for i in failure.issues] == [first, interrupt]
+        assert action.call_count == int(not before_start)
+        row = failure.partial.row()
+        assert row["status"] == "failed" and row["speed"] is None
+        if before_start:
+            assert failure.partial.t0 is None and row["ram_samples"] == []
+        else:
+            assert (row["ram_baseline"], row["ram_final"], row["duration_ns"]) == (20, 30, 100)
+    finally:
+        # Даже на исходной ревизии сбой проверки не оставляет ожидающий поток.
+        stop()
+        start()
+        if sampler.thread.ident is not None:
+            join(5)
+            assert not sampler.thread.is_alive()
+    assert run_once().repeat.row()["status"] == "completed"
+
+
+@pytest.mark.parametrize("stage", ["start", "stop"])
+def test_persistent_signal_failure(stage):
+    observed = threading.Event()
+
+    def clock():
+        observed.set()
+        return 100
+
+    sampler = m._Sampler(clock, lambda: 10)
+    stop, start = sampler.stop.set, sampler.start.set
+    close = threading.Thread(target=sampler.close)
+    sampler.thread.start()
+    try:
+        assert sampler.ready.wait(5)
+        if stage == "stop":
+            sampler.t0 = 100
+            start()
+            assert observed.wait(5)
+        with patch.object(getattr(sampler, stage), "set", side_effect=RuntimeError) as signal:
+            close.start()
+            close.join(5)
+            assert not close.is_alive() and not sampler.thread.is_alive()
+            assert signal.call_count == 2
+            assert [i.stage for i in sampler.issues] == [stage, stage]
+    finally:
+        stop()
+        start()
+        sampler.thread.join(5)
+        if close.ident is not None:
+            close.join(5)
 
 
 def test_prepared_worker_and_interrupted_join(monkeypatch):

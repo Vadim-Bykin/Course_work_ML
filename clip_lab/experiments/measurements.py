@@ -297,6 +297,14 @@ def failure_of(error: BaseException) -> Failure | None:
     return getattr(error, "_measurement_failure", None)
 
 
+def _primary_error(issues: Sequence[Issue]) -> BaseException:
+    """Выбираем причину без перестановки зарегистрированных событий."""
+    for issue in issues:
+        if isinstance(issue.error, KeyboardInterrupt):
+            return issue.error
+    return next((i.error for i in issues if i.stage == "operation"), issues[0].error)
+
+
 def _next_deadline(t0: int, at: int) -> int:
     return t0 + ((at - t0) // _STEP + 1) * _STEP
 
@@ -309,6 +317,7 @@ class _Sampler:
         self.start = threading.Event()
         self.stop = threading.Event()
         self.done = threading.Event()
+        self._closing = False
         self.thread = threading.Thread(target=self._poll, name="clip-lab-ram")
         self.t0: int | None = None
         self.t1: int | None = None
@@ -345,12 +354,15 @@ class _Sampler:
     def _poll(self) -> None:
         try:
             self.ready.set()
-            self.start.wait()
-            if self.stop.is_set():
+            # Резервный выход, если сигнал старта до t0 передать не удалось.
+            while not self.start.wait(timeout=0.1):
+                if self._closing:
+                    return
+            if self._closing:
                 return
             previous = t0 = self.t0
             deadline = t0 + _STEP
-            while not self.stop.is_set():
+            while not self._closing:
                 now = self.now()
                 if now < previous:
                     raise ValueError("Часы опроса идут назад")
@@ -359,7 +371,7 @@ class _Sampler:
                     if self.stop.wait((deadline - now) / 10**9):
                         break
                     continue
-                if self.stop.is_set():
+                if self._closing:
                     break
                 point = self.read("internal")
                 if point is None:
@@ -377,16 +389,22 @@ class _Sampler:
         finally:
             self.done.set()
 
-    def close(self) -> None:
-        self.stop.set()
-        self.start.set()  # Отказ до t0.
-        if self.thread.ident is not None:
+    def _cleanup_step(self, stage: str, action: Callable[[], object]) -> None:
+        # Сигналы и ожидания идемпотентны. Повторяем только оборванный шаг один раз.
+        for _ in range(2):
             try:
-                self.done.wait()
-                self.thread.join()
+                action()
+                return
             except BaseException as exc:
-                self.issues.append(Issue("join", exc))
-                self.thread.join()
+                self.issues.append(Issue(stage, exc))
+
+    def close(self) -> None:
+        self._closing = True
+        self._cleanup_step("stop", self.stop.set)
+        self._cleanup_step("start", self.start.set)  # Отказ до t0.
+        if self.thread.ident is not None:
+            self._cleanup_step("wait", self.done.wait)
+            self._cleanup_step("join", self.thread.join)
 
     def snapshot(self, policy: Policy, vram: Vram, encoded_rows: int | None) -> Repeat:
         # Только после join. Время чтения относится к возврату из API.
@@ -520,7 +538,7 @@ def _measure[I, T](
             issues.append(Issue("validation", exc))
             repeat = replace(repeat, failed=True)
     if issues:
-        primary = issues[0].error
+        primary = _primary_error(issues)
         vars(primary)["_measurement_failure"] = Failure(
             repeat, tuple(issues), tuple(sampler.internal)
         )
