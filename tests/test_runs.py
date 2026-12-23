@@ -42,6 +42,20 @@ CONTROLS = (
 OPS = {"image_batch": 10, "texts": 10, "gallery_build": 3}
 
 
+def control():
+    return dict(
+        images=["i"],
+        texts=["a", "b"],
+        before=("single", "cuda", 1),
+        after=("batch", "cuda", 32),
+        atol=1e-4,
+        rtol=0,
+        limits=dict(components=1e-5),
+        diagnostics=[],
+        shapes=dict(components=[1, 512]),
+    )
+
+
 def setup(root, pilot=True, reuse=()):
     scope = "pilot" if pilot else "science"
     image = inputs(root / "features", "images", scope)
@@ -118,24 +132,31 @@ def setup(root, pilot=True, reuse=()):
         reuse=reuse,
         code=dict(revision="a" * 40, dirty=False, diff_sha256=None),
         environment=env,
-        comparisons=dict(
-            control=dict(
-                images=["i"], texts=["a", "b"], atol=1e-4, rtol=0, limits=dict(components=1e-5)
-            )
-        ),
+        comparisons=dict(control=control()),
     )
 
 
-def checks(plan, delta=0.0):
-    before, after = ("single", "cuda", 1), ("batch", "cuda", 32)
-    a = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
-    b = torch.tensor([[0.0, delta]], dtype=torch.float64)
-    comparison = compare_scores(a, b, ("i",), ("a", "b"), before, after, atol=1e-4)
+def checks(plan, delta=0.0, *, spec=None, score=0.0):
+    if spec is None:
+        spec = control()
+    before, after = spec["before"], spec["after"]
+    a = torch.tensor([[score, score]], dtype=torch.float64)
+    b = torch.tensor([[score, score + delta]], dtype=torch.float64)
+    comparison = compare_scores(
+        a, b, ("i",), ("a", "b"), before, after, atol=spec["atol"], rtol=spec["rtol"]
+    )
     comparison.update(
         scores=[a.tolist(), b.tolist()],
         before=before,
         after=after,
-        deltas=dict(components=dict(max=1e-5, at=[0, 0], numeric_ok=True)),
+        deltas={
+            k: dict(
+                max=spec["limits"].get(k, 3.0),
+                at=[n - 1, m - 1],
+                numeric_ok=True if k in spec["limits"] else None,
+            )
+            for k, (n, m) in spec["shapes"].items()
+        },
     )
     ids = plan.images.ids
     batches = dict(ids=[ids[i : i + 32] for i in range(0, len(ids), 32)])
@@ -143,7 +164,7 @@ def checks(plan, delta=0.0):
         batches["tail_ids"] = [ids[:-1][i : i + 32] for i in range(0, 127, 32)]
     return dict(
         parameters_before="f" * 64,
-        parameters_after="f" * 64,
+        parameters_after=None if plan.pilot else "f" * 64,
         comparisons=dict(control=comparison),
         batches=batches,
         access=["verified_part", "splits/train.csv", "images/train.npy"] if plan.pilot else [],
@@ -308,6 +329,12 @@ def test_incomplete(plan):
         checkpoint(run, "verify")
     info = checks(plan)
     info["parameters_after"] = "0" * 64
+    with pytest.raises(ReportError):
+        finish_run(run, checks=info)
+    technical = RunPlan(**setup(plan.root, False))
+    run = checkpoint(begin_run(technical), "checks")
+    info = checks(technical)
+    info["parameters_after"] = "0" * 64
     assert finish_run(run, checks=info).report["error"]["reason"] == "parameter_mismatch"
 
 
@@ -322,8 +349,8 @@ def publish_all(run):
     return tuple(publish(p, stream(p), run.producer(n)) for p, n in run.plan.slots())
 
 
-def ready(plan):
-    run = checkpoint(begin_run(plan), "checks", checks=checks(plan))
+def ready(plan, info=None):
+    run = checkpoint(begin_run(plan), "checks", checks=checks(plan) if info is None else info)
     summary = {}
     if plan.pilot:
         run = checkpoint(run, "measure")
@@ -347,10 +374,12 @@ def ready(plan):
     return checkpoint(run, "verify"), summary
 
 
-def complete(plan):
-    run, summary = ready(plan)
+def complete(plan, info=None):
+    run, summary = ready(plan, info)
     refs = publish_all(run)
-    return finish_run(run, refs=refs, summary=summary), refs
+    return finish_run(
+        run, refs=refs, summary=summary, parameters_after="f" * 64 if plan.pilot else None
+    ), refs
 
 
 def test_three_builds(plan, monkeypatch):
@@ -362,10 +391,12 @@ def test_three_builds(plan, monkeypatch):
         read_completed(plan, run.run_id)
     for wrong in (refs[:-1], (*refs[:-1], refs[-2]), refs[::-1]):
         with pytest.raises(ReportError):
-            finish_run(run, refs=wrong, summary=summary)
+            finish_run(run, refs=wrong, summary=summary, parameters_after="f" * 64)
     assert json.loads(run.path.read_bytes())["status"] == "running"
-    finished = finish_run(run, refs=refs, summary=summary)
+    finished = finish_run(run, refs=refs, summary=summary, parameters_after="f" * 64)
     assert finished.report["status"] == "completed"
+    assert finished.report["checks"]["parameters_before"] == "f" * 64
+    assert finished.report["checks"]["parameters_after"] == "f" * 64
     assert len(finished.report["files"]) == 16
     assert len(finished.report["repeats"]) == 23
     with pytest.raises(ReportError):
@@ -446,8 +477,9 @@ def test_tamper_completed(plan):
     doc["checks"]["comparisons"]["control"]["ranks"]["image"]["i"]["orders"][1].reverse()
     bad(doc)
     doc = run.report
-    doc["checks"]["parameters_after"] = "3" * 64
-    bad(doc)
+    for value in (None, "3" * 64):
+        doc["checks"]["parameters_after"] = value
+        bad(doc)
     doc = run.report
     doc["summary"]["texts"]["std_ns"] = 1
     bad(doc)
@@ -513,7 +545,7 @@ def test_orphan_after_rename(plan, monkeypatch):
 
         patch.setattr(runs.os, "replace", fail)
         with pytest.raises(OSError):
-            finish_run(run, refs=refs, summary=summary)
+            finish_run(run, refs=refs, summary=summary, parameters_after="f" * 64)
     with pytest.raises(ReportError):
         read_completed(plan, run.run_id)
     assert json.loads(run.path.read_bytes())["status"] == "running"
@@ -622,6 +654,7 @@ def test_interrupt_paths(plan, monkeypatch, stage):
 
 def test_codes():
     assert classify_error(ValueError(), "arguments") == 2
+    assert classify_error(ReportError(), "config") == 2
     assert classify_error(OSError(), "input") == 3
     assert classify_error(ReportError(), "verify") == 3
     assert classify_error(UnconfirmedOrigin(), "publish") == 3
@@ -738,3 +771,303 @@ assert not set(sys.modules).intersection({"torch","transformers","clip_lab.clip_
         input=canonical(args),
         check=True,
     )
+
+
+def test_pilot_hash_order(plan):
+    run = checkpoint(begin_run(plan), "checks")
+    early = checks(plan) | dict(parameters_after="f" * 64)
+    with pytest.raises(ReportError):
+        checkpoint(run, "checks", checks=early)
+    active = checkpoint(run, "checks", checks=checks(plan))
+    with pytest.raises(ReportError):
+        checkpoint(active, "checks", checks=checks(plan))
+    measure = checkpoint(active, "measure")
+    with pytest.raises(ReportError):
+        finish_run(measure, parameters_after="f" * 64)
+    short = checkpoint(record_repeat(measure, repeat()), "verify")
+    with pytest.raises(ReportError, match="D09"):
+        finish_run(short, parameters_after="0" * 64)
+    interrupted = finish_run(short, failure=KeyboardInterrupt())
+    assert interrupted.report["checks"]["parameters_after"] is None
+    with pytest.raises(ReportError):
+        read_completed(plan, short.run_id)
+
+
+def test_pilot_final_hash(plan):
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    initial = run.path.read_bytes()
+    doc = json.loads(initial)
+    assert len(doc["repeats"]) == 23 and doc["checks"]["parameters_after"] is None
+    assert doc["checks"]["parameters_before"] == "f" * 64
+    for extra in ({}, dict(checks=checks(plan)), dict(parameters_after="bad")):
+        with pytest.raises(ReportError):
+            finish_run(run, refs=refs, summary=summary, **extra)
+    assert run.path.read_bytes() == initial
+    end = finish_run(run, parameters_after="0" * 64, refs=refs, summary=summary)
+    failed = json.loads(end.path.read_bytes())
+    assert failed["checks"] == doc["checks"] | dict(parameters_after="0" * 64)
+    assert failed["repeats"] == doc["repeats"]
+    assert failed["features"][1:] == doc["features"] and len(failed["files"]) == 16
+    assert failed["status"] == "failed" and failed["error"]["reason"] == "parameter_mismatch"
+    assert failed["error"]["code"] == 5
+    with pytest.raises(ReportError):
+        read_completed(plan, run.run_id)
+    with pytest.raises(ReportError, match="устаревшая"):
+        finish_run(run, parameters_after="f" * 64, refs=refs, summary=summary)
+    assert end.path.read_bytes() == canonical(failed) + b"\n"
+
+
+def test_technical_both_hashes(tmp_path):
+    plan = RunPlan(**setup(tmp_path, False))
+    run = checkpoint(begin_run(plan), "checks", checks=checks(plan) | dict(parameters_after=None))
+    with pytest.raises(ReportError):
+        checkpoint(run, "verify")
+    with pytest.raises(ReportError):
+        finish_run(run, parameters_after="f" * 64)
+
+
+def device_comparison():
+    return control() | dict(
+        before=("batch", "cpu", 32),
+        after=("batch", "cuda", 32),
+        rtol=1e-3,
+        limits={},
+        diagnostics=["components", "raw"],
+        shapes=dict(components=[1, 512], raw=[2, 512]),
+    )
+
+
+def comparison_inputs(root, spec):
+    args = setup(root, False)
+    args["comparisons"]["control"] = spec
+    return RunPlan(**args)
+
+
+def reject_comparison(plan, info, run, mutate):
+    bad = json.loads(canonical(info))
+    mutate(bad["comparisons"]["control"])
+    with pytest.raises(ReportError):
+        checkpoint(begin_run(plan), "checks", checks=bad)
+    doc = run.report
+    doc["checks"] = bad
+    run.path.write_bytes(canonical(doc) + b"\n")
+    with pytest.raises(ReportError):
+        read_completed(plan, run.run_id)
+
+
+def test_modes_scores_and_coordinates(tmp_path):
+    plan = RunPlan(**setup(tmp_path, False))
+    info = checks(plan)
+    run, _ = complete(plan, info)
+    for mutate in (
+        lambda c: c.update(after=c["before"]),
+        lambda c: c.update(before=["any", "cpu", 9999], after=["any", "cpu", 9999]),
+        lambda c: c.update(before=["single", "cuda", True]),
+        lambda c: c.update(after=["batch", "cpu", 32]),
+        lambda c: c.update(after=["batch", "cuda", 31]),
+        lambda c: c.update(scores=[[[2.0, 2.0]], [[2.0, 2.0]]]),
+        lambda c: c["deltas"]["components"].update(at=[99999, 99999]),
+        lambda c: c["deltas"]["components"].update(at=[0, 512]),
+        lambda c: c["deltas"]["components"].update(at=[1, 0]),
+        lambda c: c["deltas"]["components"].update(at=[-1, 0]),
+        lambda c: c["deltas"]["components"].update(at=[0, False]),
+        lambda c: c["deltas"]["components"].update(numeric_ok=None),
+        lambda c: c["ranks"]["text"]["a"].update(orders=[[], []]),
+    ):
+        reject_comparison(plan, info, run, mutate)
+    # Даже согласованное изменение режима и H в JSON не меняет доверенный план.
+    doc = run.report
+    for part in ("effective", "checks"):
+        doc[part]["comparisons"]["control"]["after"] = ["batch", "cuda", 31]
+    doc["config_sha256"] = fingerprint(doc["effective"])
+    assert doc["config_sha256"] != run.report["config_sha256"]
+    run.path.write_bytes(canonical(doc) + b"\n")
+    with pytest.raises(ReportError):
+        read_completed(plan, run.run_id)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_same_mode_and_cosine_boundary(tmp_path, sign):
+    import math
+
+    from clip_lab.clip_encoder.validation import COS_TOL
+
+    assert runs._COS_TOL == COS_TOL
+    spec = control() | dict(before=("batch", "cuda", 16), after=("batch", "cuda", 16))
+    plan = comparison_inputs(tmp_path, spec)
+    limit = 1 + COS_TOL
+    info = checks(plan, spec=spec, score=sign * limit)
+    run, _ = complete(plan, info)
+    assert read_completed(plan, run.run_id).report["checks"]["comparisons"]["control"]["rank_match"]
+    outside = sign * math.nextafter(limit, math.inf)
+    reject_comparison(plan, info, run, lambda c: c.update(scores=[[[outside, outside]]] * 2))
+
+
+def test_diagnostics_and_required_cosines(tmp_path):
+    spec = device_comparison()
+    plan = comparison_inputs(tmp_path, spec)
+    # Допуск относительно CPU нужен для этой ненулевой разности.
+    info = checks(plan, -0.0004, spec=spec, score=0.5)
+    run, _ = complete(plan, info)
+    c = read_completed(plan, run.run_id).report["checks"]["comparisons"]["control"]
+    assert c["acceptance_eligible"] and c["max"] > spec["atol"]
+    assert c["deltas"]["raw"] == dict(max=3.0, at=[1, 511], numeric_ok=None)
+    for mutate in (
+        lambda c: c["deltas"].pop("raw"),
+        lambda c: c["deltas"].update(extra=c["deltas"]["raw"]),
+        lambda c: c["deltas"]["raw"].update(numeric_ok=False),
+        lambda c: c["deltas"]["raw"].update(numeric_ok=True),
+        lambda c: c["deltas"]["raw"].update(at=[2, 0]),
+        lambda c: c["deltas"]["raw"].update(max=-1.0),
+        lambda c: c["deltas"]["raw"].update(secret="x"),
+        lambda c: c["deltas"]["raw"].pop("at"),
+        lambda c: c.update(numeric_ok=None),
+    ):
+        reject_comparison(plan, info, run, mutate)
+    bad = checks(plan, -0.001, spec=spec, score=0.5)
+    failed = checkpoint(begin_run(plan), "checks", checks=bad)
+    assert failed.report["error"]["violations"] == ["numeric_mismatch"]
+
+
+def test_required_delta_and_optional_diagnostics(tmp_path):
+    spec = control() | dict(diagnostics=["raw"], shapes=dict(components=[1, 512], raw=[1, 512]))
+    plan = comparison_inputs(tmp_path, spec)
+    info = checks(plan, spec=spec)
+    info["comparisons"]["control"]["deltas"]["components"].update(max=1.1e-5, numeric_ok=False)
+    failed = checkpoint(begin_run(plan), "checks", checks=info)
+    assert failed.report["status"] == "failed"
+    assert failed.report["error"]["violations"] == ["numeric_mismatch"]
+
+
+def test_only_cosines(tmp_path):
+    spec = control() | dict(before=("batch", "cuda", 32), limits={}, shapes={})
+    plan = comparison_inputs(tmp_path, spec)
+    run, _ = complete(plan, checks(plan, spec=spec))
+    assert (
+        read_completed(plan, run.run_id).report["checks"]["comparisons"]["control"]["deltas"] == {}
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        dict(before=["single", "cpu", False]),
+        dict(after=["batch", "gpu", 32]),
+        dict(diagnostics=["components"]),
+        dict(diagnostics=["raw", "raw"]),
+        dict(shapes=dict(components=[0, 512])),
+        dict(shapes=dict(components=[1, True])),
+        dict(shapes={}),
+        dict(limits=dict(components=None)),
+        dict(atol=None),
+    ],
+)
+def test_bad_comparison_plan(tmp_path, patch):
+    with pytest.raises(ReportError):
+        comparison_inputs(tmp_path, control() | patch)
+
+
+@pytest.mark.parametrize("phase", ["model", "checks", "verify"])
+@pytest.mark.parametrize(
+    ("fault", "reason", "code"),
+    [
+        (PermissionError, "write", 5),
+        (lambda: OSError(errno.ENOSPC, "full"), "disk", 4),
+        (MemoryError, "ram", 4),
+        (KeyboardInterrupt, "interrupt", 130),
+    ],
+)
+def test_checkpoint_write_context(tmp_path, phase, fault, reason, code, monkeypatch):
+    plan = RunPlan(**setup(tmp_path, False))
+    run = checkpoint(begin_run(plan), "model")
+    if phase != "model":
+        run = checkpoint(run, "checks", checks=checks(plan))
+    if phase == "verify":
+        run = checkpoint(run, "verify")
+    previous = run.path.read_bytes()
+    cause = fault()
+
+    def fail(*args):
+        raise cause
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs.os, "replace", fail)
+        with pytest.raises(type(cause)) as caught:
+            checkpoint(run, phase)
+    assert caught.value is cause and run.path.read_bytes() == previous
+    assert classify_error(cause, phase) == classify_error(cause, "write") == code
+    end = finish_run(run, failure=caught.value)
+    doc = json.loads(end.path.read_bytes())
+    assert doc["status"] == ("interrupted" if code == 130 else "failed")
+    assert doc["error"]["phase"] == phase
+    assert (doc["error"]["reason"], doc["error"]["code"]) == (reason, code)
+    with pytest.raises(ReportError):
+        read_completed(plan, run.run_id)
+
+
+def test_input_and_stale_not_write(tmp_path, monkeypatch):
+    plan = RunPlan(**setup(tmp_path, False))
+    old = begin_run(plan)
+    current = checkpoint(old, "checks", checks=checks(plan))
+    with pytest.raises(ReportError) as caught:
+        checkpoint(old, "model")
+    assert classify_error(caught.value, "write") == 3
+    run = checkpoint(current, "verify")
+
+    def denied(*args):
+        raise PermissionError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_read", denied)
+        with pytest.raises(PermissionError) as error:
+            checkpoint(run, "verify")
+    assert classify_error(error.value, "verify") == 3
+    info = finish_run(run, failure=error.value).report["error"]
+    assert info["code"] == 3 and info["reason"] == "input"
+
+
+def test_secondary_error_keeps_primary(plan, monkeypatch):
+    run = checkpoint(begin_run(plan), "model")
+    previous = run.path.read_bytes()
+
+    def fail(*args):
+        raise OSError(errno.ENOSPC, "secondary")
+
+    primary = PermissionError()
+
+    def deny(*args):
+        raise primary
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs.os, "replace", deny)
+        with pytest.raises(PermissionError) as caught:
+            checkpoint(run, "checks")
+        patch.setattr(runs.os, "replace", fail)
+        with pytest.raises(PermissionError) as again:
+            finish_run(run, failure=caught.value)
+    assert again.value is primary and primary.__notes__
+    assert classify_error(again.value, "model") == 5
+    assert run.path.read_bytes() == previous
+
+
+def test_allocator_invariants(plan):
+    run = checkpoint(checkpoint(begin_run(plan), "checks", checks=checks(plan)), "measure")
+    for patch in (
+        dict(allocated=19),
+        dict(peak_allocated=31),
+        dict(peak_allocated=9),
+        dict(peak_reserved=14),
+        dict(reserved=False),
+    ):
+        with pytest.raises(ReportError, match="VRAM"):
+            record_repeat(run, repeat() | patch)
+    equal = dict(allocated=20, reserved=20, peak_allocated=20, peak_reserved=20)
+    assert record_repeat(run, repeat() | equal).report["repeats"][0]["reserved"] == 20
+    end, _ = complete(plan)
+    for patch in (dict(allocated=19), dict(peak_reserved=19)):
+        doc = end.report
+        doc["repeats"][0].update(patch)
+        end.path.write_bytes(canonical(doc) + b"\n")
+        with pytest.raises(ReportError, match="VRAM"):
+            read_completed(plan, end.run_id)

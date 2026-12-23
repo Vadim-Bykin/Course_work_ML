@@ -9,7 +9,8 @@ import re
 import stat
 import statistics
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import InitVar, asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,8 @@ from clip_lab.feature_store.identity import check_run
 
 type Phase = Literal["preflight", "model", "checks", "measure", "publish", "verify"]
 _PHASES = ("preflight", "model", "checks", "measure", "publish", "verify")
+# D09. Согласованность с validation.COS_TOL проверяет тест без импорта Torch здесь.
+_COS_TOL = 1e-6
 _COUNTS = {"image_batch": 10, "texts": 10, "gallery_build": 3}
 _CONTROLS = (
     "a red circle on a white background",
@@ -230,7 +233,17 @@ class RunPlan:
         _same(config | overrides, config, "опции")
         _require(type(comparisons) is dict and bool(comparisons), "обязательные проверки")
         for name, spec in comparisons.items():
-            _fields(spec, "images texts atol rtol limits")
+            _fields(spec, "images texts before after atol rtol limits diagnostics shapes")
+            for mode in ("before", "after"):
+                triple = spec[mode]
+                _require(
+                    type(triple) in (tuple, list)
+                    and len(triple) == 3
+                    and _token(triple[0])
+                    and triple[1] in ("cpu", "cuda")
+                    and _int(triple[2], 1),
+                    "режим плана",
+                )
             _require(_token(name) and _number(spec["atol"]) and _number(spec["rtol"]), "сравнение")
             for axis in ("images", "texts"):
                 ids = spec[axis]
@@ -243,10 +256,27 @@ class RunPlan:
                 )
             limits = spec["limits"]
             _require(
-                type(limits) is dict
-                and bool(limits)
-                and all(_token(k) and _number(v) for k, v in limits.items()),
+                type(limits) is dict and all(_token(k) and _number(v) for k, v in limits.items()),
                 "численные критерии",
+            )
+            diagnostics, shapes = spec["diagnostics"], spec["shapes"]
+            _require(
+                type(diagnostics) in (list, tuple)
+                and all(map(_token, diagnostics))
+                and len(set(diagnostics)) == len(diagnostics)
+                and limits.keys().isdisjoint(diagnostics),
+                "диагностические показатели",
+            )
+            _require(
+                type(shapes) is dict
+                and shapes.keys() == limits.keys() | set(diagnostics)
+                and all(
+                    type(shape) in (list, tuple)
+                    and len(shape) == 2
+                    and all(_int(n, 1) for n in shape)
+                    for shape in shapes.values()
+                ),
+                "формы дельт",
             )
         refs = tuple(self.reuse)
         _require(len({r.modality for r in refs}) == len(refs), "повторные ссылки")
@@ -332,15 +362,17 @@ def _scores(spec: dict, result: dict) -> tuple[bool, bool]:
             type(mat) is list
             and len(mat) == len(images)
             and all(
-                type(row) is list and len(row) == len(texts) and all(type(x) is float for x in row)
+                type(row) is list
+                and len(row) == len(texts)
+                and all(
+                    type(x) is float and math.isfinite(x) and abs(x) <= 1 + _COS_TOL for x in row
+                )
                 for row in mat
             ),
-            "форма",
+            "форма или диапазон косинусов",
         )
     for mode in ("before", "after"):
-        _require(type(result[mode]) is list and len(result[mode]) == 3, "режим")
-        name, device, batch = result[mode]
-        _require(_token(name) and device in ("cpu", "cuda") and _int(batch, 1), "режим")
+        _same(result[mode], spec[mode], "режим сравнения")
     left, right = matrices
     differences = [
         (abs(a - right[i][j]), [i, j], abs(a))
@@ -404,20 +436,35 @@ def _scores(spec: dict, result: dict) -> tuple[bool, bool]:
         "допуск",
     )
     deltas = result["deltas"]
-    _require(type(deltas) is dict and deltas.keys() == spec["limits"].keys(), "дельты")
-    for key, limit in spec["limits"].items():
+    _require(type(deltas) is dict and deltas.keys() == spec["shapes"].keys(), "дельты")
+    for key, shape in spec["shapes"].items():
         value = deltas[key]
         _fields(value, "max at numeric_ok")
         _require(
             _number(value["max"])
             and type(value["at"]) is list
             and len(value["at"]) == 2
-            and all(map(_int, value["at"]))
-            and value["numeric_ok"] is (value["max"] <= limit),
-            "порог",
+            and all(_int(i) and i < n for i, n in zip(value["at"], shape, strict=True)),
+            "максимум и координаты дельты",
         )
-        numeric &= value["numeric_ok"]
+        if key in spec["limits"]:
+            ok = value["max"] <= spec["limits"][key]
+            _require(value["numeric_ok"] is ok, "порог")
+            numeric &= ok
+        else:
+            _require(value["numeric_ok"] is None, "диагностика без порога")
     return bool(pairs), not numeric
+
+
+def _set_checks(doc: dict, checks: dict) -> None:
+    _require(doc["checks"] is None and doc["phase"] == "checks", "фаза или повтор проверок")
+    snapshot = json.loads(canonical(checks))
+    if doc["effective"]["scope"] == "pilot":
+        _require(
+            type(snapshot) is dict and snapshot.get("parameters_after") is None,
+            "итоговый SHA только после серии D09",
+        )
+    doc["checks"] = snapshot
 
 
 def _checks(doc: dict, *, complete: bool) -> list[str]:
@@ -455,7 +502,7 @@ def _checks(doc: dict, *, complete: bool) -> list[str]:
     _require(type(access) is list and all(x in allowed for x in access), "доступ")
     if complete:
         _require(
-            after is not None
+            (after is not None or (plan["scope"] == "pilot" and doc["status"] == "running"))
             and actual.keys() == expected.keys()
             and set(access) == set(allowed)
             and batches.keys() == ({"ids", "tail_ids"} if allowed else {"ids"}),
@@ -528,6 +575,17 @@ def _repeat(plan: dict, row: dict, index: int) -> None:
             and _int(error["code"]),
             "ошибка RAM",
         )
+    # Один распределитель, единое окно пиков после сброса. Для сбоя возможны пропуски.
+    for low, high in (
+        ("allocated", "reserved"),
+        ("peak_allocated", "peak_reserved"),
+        ("allocated", "peak_allocated"),
+        ("reserved", "peak_reserved"),
+    ):
+        a, b = row[low], row[high]
+        if row["status"] == "failed" and (a is None or b is None):
+            continue
+        _require(_int(a) and _int(b, a), "VRAM")
     if row["status"] == "failed":
         for key in (
             "duration_ns",
@@ -603,11 +661,9 @@ def _repeat(plan: dict, row: dict, index: int) -> None:
         ],
         "RAM",
     )
-    for k in ("allocated", "reserved"):
-        _require(_int(row[k]) and _int(row["peak_" + k], row[k]), "VRAM")
 
 
-def _measurements(doc: dict, *, complete: bool) -> None:
+def _repeat_series(doc: dict, *, complete: bool) -> None:
     plan, rows = doc["effective"], doc["repeats"]
     _require(type(rows) is list, "повторы")
     for index, row in enumerate(rows):
@@ -616,30 +672,35 @@ def _measurements(doc: dict, *, complete: bool) -> None:
             _require(not complete and index == len(rows) - 1, "неудачный повтор")
     if complete:
         _require(len(rows) == sum(plan["repeats"].values()), "неполный набор D09")
-        summary = doc["summary"]
-        _require(type(summary) is dict and summary.keys() == plan["repeats"].keys(), "сводка")
-        for op, values in summary.items():
-            _fields(
-                values,
-                "median_ns mean_ns min_ns max_ns std_ns median_speed ram_max_observed "
-                "peak_allocated peak_reserved",
-            )
-            _require(all(map(_number, values.values())), "агрегаты")
-            group = [r for r in rows if r["operation"] == op]
-            for k in ("ram_max_observed", "peak_allocated", "peak_reserved"):
-                _same(values[k], max(r[k] for r in group), k)
-            times = [r["duration_ns"] for r in group]
-            _same([values["min_ns"], values["max_ns"]], [min(times), max(times)], "диапазон")
-            expected = dict(
-                median_ns=statistics.median(times),
-                mean_ns=statistics.mean(times),
-                std_ns=statistics.pstdev(times),
-                median_speed=statistics.median(r["speed"] for r in group),
-            )
-            _require(
-                all(math.isclose(values[k], v, rel_tol=1e-12) for k, v in expected.items()),
-                "сводка D09",
-            )
+
+
+def _measurements(doc: dict) -> None:
+    _repeat_series(doc, complete=True)
+    plan, rows = doc["effective"], doc["repeats"]
+    summary = doc["summary"]
+    _require(type(summary) is dict and summary.keys() == plan["repeats"].keys(), "сводка")
+    for op, values in summary.items():
+        _fields(
+            values,
+            "median_ns mean_ns min_ns max_ns std_ns median_speed ram_max_observed "
+            "peak_allocated peak_reserved",
+        )
+        _require(all(map(_number, values.values())), "агрегаты")
+        group = [r for r in rows if r["operation"] == op]
+        for k in ("ram_max_observed", "peak_allocated", "peak_reserved"):
+            _same(values[k], max(r[k] for r in group), k)
+        times = [r["duration_ns"] for r in group]
+        _same([values["min_ns"], values["max_ns"]], [min(times), max(times)], "диапазон")
+        expected = dict(
+            median_ns=statistics.median(times),
+            mean_ns=statistics.mean(times),
+            std_ns=statistics.pstdev(times),
+            median_speed=statistics.median(r["speed"] for r in group),
+        )
+        _require(
+            all(math.isclose(values[k], v, rel_tol=1e-12) for k, v in expected.items()),
+            "сводка D09",
+        )
 
 
 _REASONS = {
@@ -690,6 +751,8 @@ def _reason(exc: BaseException, phase: str) -> str:
             return "disk"
         if isinstance(e, TimeoutError):
             return "timeout"
+    if any(isinstance(e, OSError) and getattr(e, "_report_write", False) for e in chain):
+        return "write"
     if any(
         isinstance(e, (CorruptVersion, IncompatibleVersion, UnconfirmedOrigin, DatasetError))
         for e in chain
@@ -697,7 +760,7 @@ def _reason(exc: BaseException, phase: str) -> str:
         return "input"
     if phase in ("config", "arguments"):
         return "configuration"
-    if phase in ("verify", "preflight", "input"):
+    if phase in ("verify", "preflight", "input") or isinstance(exc, ReportError):
         return "input"
     if phase in ("publish", "write") or isinstance(exc, StoreError):
         return "write"
@@ -753,12 +816,23 @@ def _read(plan: RunPlan, uid: str) -> bytes:
     return path.read_bytes()
 
 
+@contextmanager
+def _writing_report() -> Iterator[None]:
+    """Сохранить тип и системные коды исходной ошибки независимо от фазы запуска."""
+    try:
+        yield
+    except OSError as exc:
+        exc._report_write = True
+        raise
+
+
 def _save(plan: RunPlan, doc: dict, previous: bytes | None) -> Run:
     uid = doc["run_id"]
     path = _path(plan, uid)
     raw = canonical(doc) + b"\n"
     lock = path.parent / ".writing"
-    lock.mkdir()
+    with _writing_report():
+        lock.mkdir()
     try:
         if previous is not None:
             current = _read(plan, uid)
@@ -768,13 +842,15 @@ def _save(plan: RunPlan, doc: dict, previous: bytes | None) -> Run:
             )
         elif os.path.lexists(path):
             raise FileExistsError("Отчёт уже существует")
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(stream.name, path)
+        with _writing_report():
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(stream.name, path)
     finally:
-        lock.rmdir()
+        with _writing_report():
+            lock.rmdir()
     return Run(plan, uid, raw)
 
 
@@ -785,8 +861,9 @@ def begin_run(plan: RunPlan, *, retry_of: str | None = None) -> Run:
     uid = str(uuid4())
     check_run(uid, 0)
     _require(uid != retry_of, "retry_of")
-    parent = storage._directory(plan.root, "runs", create=True)
-    (parent / uid).mkdir()
+    with _writing_report():
+        parent = storage._directory(plan.root, "runs", create=True)
+        (parent / uid).mkdir()
     doc = dict(
         json.loads(plan._static),
         run_id=uid,
@@ -816,10 +893,9 @@ def checkpoint(run: Run, phase: Phase, *, checks: dict | None = None) -> Run:
         and _PHASES.index(phase) >= _PHASES.index(doc["phase"]),
         "фаза",
     )
-    if checks is not None:
-        _require(doc["checks"] is None and phase == "checks", "повтор проверок")
-        doc["checks"] = json.loads(canonical(checks))
     doc["phase"] = phase
+    if checks is not None:
+        _set_checks(doc, checks)
     if _checks(doc, complete=phase in ("measure", "publish", "verify")):
         # Не оставляем зафиксированную инверсию в состоянии running.
         if run.report["phase"] != "checks":
@@ -843,7 +919,7 @@ def record_repeat(run: Run, repeat: dict, *, output: FeatureRef | None = None) -
         doc["features"].append(dict(asdict(output), role="created"))
         doc["files"].extend(_files(run.plan.root, run.plan.images, output))
     doc["repeats"].append(row)
-    _measurements(doc, complete=False)
+    _repeat_series(doc, complete=False)
     return _save(run.plan, doc, run._raw)
 
 
@@ -924,21 +1000,47 @@ def finish_run(
     run: Run,
     *,
     checks: dict | None = None,
+    parameters_after: str | None = None,
     refs: Sequence[FeatureRef] = (),
     summary: dict | None = None,
     limitations: Sequence[str] = (),
     failure: BaseException | None = None,
     authors: Mapping[str, RunPlan] | None = None,
 ) -> Run:
-    """Нет ручного статуса успеха. При отказе записи исходная причина сохраняется."""
+    """Завершить попытку. Для пилота parameters_after поступает из verify после серии D09."""
     doc = run.report
     _require(doc["status"] == "running", "завершённая попытка")
     if checks is not None:
-        _require(doc["checks"] is None and doc["phase"] == "checks", "фаза проверок")
-        doc["checks"] = json.loads(canonical(checks))
+        _set_checks(doc, checks)
+    if parameters_after is not None:
+        _require(
+            run.plan.pilot and doc["phase"] == "verify" and _hex(parameters_after),
+            "итоговый SHA пилота в verify",
+        )
+        _repeat_series(doc, complete=True)
+        _require(doc["checks"]["parameters_after"] is None, "повтор итогового SHA")
+        doc["checks"]["parameters_after"] = parameters_after
     violations = _checks(doc, complete=False)
     doc["limitations"] = list(limitations)
     _limitations(doc["limitations"])
+    # При несовпадении SHA сохраняем также переданные выходы для разбора без допуска.
+    preserve_outputs = parameters_after is not None and bool(refs)
+    if failure is None and (not violations or preserve_outputs):
+        _require(doc["phase"] == "verify", "нужна фаза verify")
+        if run.plan.pilot:
+            _require(parameters_after is not None, "отсутствует итоговый SHA пилота")
+            _same(
+                doc["features"],
+                [dict(asdict(r), role="created") for r in refs[1:]],
+                "результаты построений",
+            )
+        doc["features"] = [
+            dict(asdict(r), role="created" if r.run_id == run.run_id else "reused") for r in refs
+        ]
+        doc["files"] = _outputs(run.plan, doc, authors or {}, {run.run_id})
+        doc["summary"] = summary
+        if violations and summary is not None:
+            _measurements(doc)
     if failure is not None or violations:
         reason = _reason(failure, doc["phase"]) if failure is not None else violations[0]
         if violations and reason != "interrupt":
@@ -949,18 +1051,7 @@ def finish_run(
             review_required=bool(violations),
         )
     else:
-        _require(doc["phase"] == "verify", "нужна фаза verify")
-        doc.update(status="completed", summary=summary)
-        if run.plan.pilot:
-            _same(
-                doc["features"],
-                [dict(asdict(r), role="created") for r in refs[1:]],
-                "результаты построений",
-            )
-        doc["features"] = [
-            dict(asdict(r), role="created" if r.run_id == run.run_id else "reused") for r in refs
-        ]
-        doc["files"] = _outputs(run.plan, doc, authors or {}, {run.run_id})
+        doc["status"] = "completed"
     doc["finished_utc"] = _utc()
     _require(_time(doc["finished_utc"]) >= _time(doc["started_utc"]), "порядок времени")
     if doc["status"] == "completed":
@@ -1012,7 +1103,7 @@ def _completed(plan: RunPlan, uid: str, doc: dict) -> None:
             "ограничение B=1",
         )
     _require(not _checks(doc, complete=True), "критерии")
-    _measurements(doc, complete=True)
+    _measurements(doc)
     if plan.pilot:
         _same(
             [r["run_sha256"] for r in doc["repeats"] if r["operation"] == "gallery_build"],
