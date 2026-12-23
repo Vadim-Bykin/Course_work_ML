@@ -2,15 +2,20 @@
 
 import csv
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
 from . import audit, splits
 from .base import ID_SCHEMA, PARTS, DatasetSpec, ImageSample, canonical, fingerprint, require
 from .integrity import diagnostic, file_hash, rgb_hash
+from .pilot_input import _CSV, _NPY, PilotMetadata, _check_context
 
 SCHEMA = 1
 CLASSES = ("class_id", "source_name", "display_name")
@@ -43,9 +48,18 @@ def write_csv(path: Path, columns: tuple[str, ...], rows: Iterable[tuple]) -> No
         writer.writerows(rows)
 
 
-def _rows(path: Path, columns: tuple[str, ...]) -> Iterator[list[str]]:
+def _plain_lines(lines: Iterable[str]) -> Iterator[str]:
+    # Все шесть полей train записаны без кавычек, конец каждой строки — LF.
+    for i, line in enumerate(lines):
+        require(
+            line.endswith("\n") and "\r" not in line and '"' not in line, f"Формат CSV train #{i}"
+        )
+        yield line
+
+
+def _rows(path: Path, columns: tuple[str, ...], *, plain: bool = False) -> Iterator[list[str]]:
     with path.open(encoding="utf-8", newline="") as stream:
-        reader = csv.reader(stream, strict=True)
+        reader = csv.reader(_plain_lines(stream) if plain else stream, strict=True)
         require(next(reader, None) == list(columns), f"Неверные столбцы {path.name}")
         for row in reader:
             require(len(row) == len(columns), f"Строка {reader.line_num} в {path.name}")
@@ -92,47 +106,145 @@ def _checked(path: Path, manifest: dict, name: str) -> Path:
     return file
 
 
-def _images(
-    path: Path, manifest: dict, part: str, *, digests: dict[str, str] | None = None
-) -> Iterator[ImageSample]:
-    require(part in manifest["counts"], f"Неизвестная часть {part}")
-    listing = _checked(path, manifest, f"splits/{part}.csv")
-    name = f"images/{part}.npy"
-    if digests is None:
-        _checked(path, manifest, name)
-    array = np.load(path / name, mmap_mode="r", allow_pickle=False)
-    height, width, channels = manifest["shape"]
+def _array(
+    file: Path, count: int, shape: tuple[int, int, int], *, pilot: bool = False
+) -> np.memmap:
+    if pilot:
+        with file.open("rb") as stream:
+            require(np.lib.format.read_magic(stream) == (1, 0), "Версия NPY train")
+    array = np.load(file, mmap_mode="r", allow_pickle=False)
     require(
         isinstance(array, np.memmap)
         and array.dtype == np.uint8
-        and channels == 3
-        and array.shape == (manifest["counts"][part], height, width, channels)
+        and shape[2] == 3
+        and array.shape == (count, *shape)
         and array.flags.c_contiguous,
-        f"Тип или форма {name}",
+        f"Тип или форма {file.name}",
     )
+    if pilot:
+        require(file.stat().st_size == array.offset + array.nbytes, "Размер NPY train")
+    return array
+
+
+def _sample_rows(
+    listing: Path, part: str, count: int, shape: tuple[int, int, int], *, pilot: bool = False
+) -> Iterator[tuple[str, str]]:
+    height, width, _ = shape
     previous = ""
     rows = 0
-    for i, (index, sid, split, w, h, digest) in enumerate(_rows(listing, SAMPLES)):
+    for i, (index, sid, split, w, h, digest) in enumerate(_rows(listing, SAMPLES, plain=pilot)):
         require(
-            i < len(array)
+            i < count
             and (index, split, w, h) == (str(i), part, str(width), str(height))
             and sid > previous,
             f"Неверный порядок строк {part} #{i}",
         )
+        if pilot:
+            require(
+                all(re.fullmatch("[0-9a-f]{64}", v) for v in (sid, digest)),
+                f"Формат хешей train #{i}",
+            )
         previous = sid
         rows += 1
+        yield sid, digest
+    require(rows == count, f"Неверное количество строк {part}")
+
+
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
+class VerifiedPart:
+    """Проверены файлы и оба префикса. RGB проверяется при выдаче каждой строки."""
+
+    metadata: PilotMetadata
+    ids: tuple[str, ...]
+    tail_ids: tuple[str, ...]
+
+
+# Привязка по идентичности. Массив только для чтения живёт вместе с допуском.
+_verified: WeakKeyDictionary[VerifiedPart, tuple[np.memmap, tuple[tuple[str, str], ...]]] = (
+    WeakKeyDictionary()
+)
+
+
+def verify_train(metadata: PilotMetadata) -> VerifiedPart:
+    """Проверить оба файла целиком до первого чтения RGB, сохранить только префикс CSV."""
+    with diagnostic("Допуск train"):
+        _check_context(metadata)
+        directory = metadata.directory
+        evidence = {"artifacts": {_CSV: metadata.split_sha256, _NPY: metadata.images_sha256}}
+        listing = _checked(directory, evidence, _CSV)
+        records = []
+        for row in _sample_rows(
+            listing, metadata.split, metadata.count, metadata.shape, pilot=True
+        ):
+            if len(records) < metadata.size:
+                records.append(row)
+        ids = tuple(sid for sid, _ in records)
+        tail = ids[: metadata.tail_size]
+        require(
+            len(ids) == metadata.size and fingerprint(ids) == metadata.ids_sha256, "H первых 128 ID"
+        )
+        require(fingerprint(tail) == metadata.tail_ids_sha256, "H первых 127 ID")
+        file = _checked(directory, evidence, _NPY)
+        with diagnostic(file):
+            array = _array(file, metadata.count, metadata.shape, pilot=True)
+        part = VerifiedPart(metadata, ids, tail)
+        _verified[part] = (array, tuple(records))
+        return part
+
+
+def _images(
+    path: Path,
+    manifest: dict,
+    part: str,
+    *,
+    digests: dict[str, str] | None = None,
+    verified: VerifiedPart | None = None,
+) -> Iterator[ImageSample]:
+    name = f"images/{part}.npy"
+    if verified is None:
+        require(part in manifest["counts"], f"Неизвестная часть {part}")
+        listing = _checked(path, manifest, f"splits/{part}.csv")
+        if digests is None:
+            _checked(path, manifest, name)
+        count = manifest["counts"][part]
+        shape = tuple(manifest["shape"])
+        array = _array(path / name, count, shape)
+        rows = _sample_rows(listing, part, count, shape)
+    else:
+        array, records = _verified[verified]
+        rows = iter(records)
+    for i, (sid, digest) in enumerate(rows):
+        if verified is not None:
+            require(sid == verified.ids[i], f"Порядок ID train #{i}")
+        if digests is not None or verified is not None:
+            where = f"{part} #{i}" if verified is not None else f"{part} #{i} {sid}"
+            require(rgb_hash(array[i]) == digest, f"Несовпадение RGB {where}")
         if digests is not None:
-            require(rgb_hash(array[i]) == digest, f"Несовпадение RGB {part} #{i} {sid}")
             digests[sid] = digest
         yield ImageSample(sid, array[i])
-    require(rows == len(array), f"Неверное количество строк {part}")
     if digests is not None:
         _checked(path, manifest, name)
 
 
-def iter_images(path: Path, part: str) -> Iterator[ImageSample]:
-    """Читает только паспорт, список без меток и NPY выбранной части."""
+class _Default(Enum):
+    ORDINARY = 0
+
+
+def iter_images(
+    path: Path, part: str, *, verified_part: VerifiedPart | _Default = _Default.ORDINARY
+) -> Iterator[ImageSample]:
+    """Без аргумента — обычный Э2. При явном допуске — только проверенный префикс."""
     with diagnostic(path):
+        if verified_part is not _Default.ORDINARY:
+            require(
+                type(verified_part) is VerifiedPart and verified_part in _verified,
+                "Недействительный допуск train",
+            )
+            metadata = verified_part.metadata
+            require(path == metadata.directory and part == metadata.split, "Путь или часть train")
+            _check_context(metadata)
+            yield from _images(path, {}, part, verified=verified_part)
+            return
         manifest = _manifest(path)
         require(path.parent.name == manifest["dataset_id"], "Версия не опубликована")
         yield from _images(path, manifest, part)

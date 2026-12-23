@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,17 +10,24 @@ from tempfile import NamedTemporaryFile
 
 from .base import ID_SCHEMA, DatasetError, canonical, fingerprint, require
 from .integrity import diagnostic, file_hash
+from .pilot_input import (
+    _COUNT,
+    _CSV,
+    _DATASET,
+    _DOI,
+    _NPY,
+    _OUTPUT,
+    _SHAPE,
+    _VERSION,
+    _directory,
+    _regular,
+)
 from .storage import _check_review, _checked, _images, _manifest
 
 _BASE = "240264dd47f34a36a027b7b509c6018f5c406d60"
 _LOCK = "configs/datasets.lock.json"
-_OUTPUT = "data/pilot-inputs/bloodmnist-train.json"
-_DATASET = "bloodmnist_224"
-_DOI = "10.5281/zenodo.10519652"
 _LOCAL = "534bfb674fcfcfecf691aaca942ced2181d3affae9528a645ae51d12e9f3e1a1"
 _AUDIT = "1015d36af7ecbfb3295c84d962f2503f9ba21ba823815de10439d373a3add8e0"
-_CSV = "splits/train.csv"
-_NPY = "images/train.npy"
 
 
 @dataclass(frozen=True)
@@ -35,10 +41,10 @@ class _Pins:
 
 
 _APPROVED = _Pins(
-    "7266c017c6fb36a9c95bd37298e24b990b70adacfdbc26933468680932a6664a",
+    _VERSION,
     "8367f5052293a9f55abe7c13af387ff2c1d58fb1e729b4365ef19a8199c9a6f4",
-    11959,
-    (224, 224, 3),
+    _COUNT,
+    _SHAPE,
     (
         (128, "95dc502631db45043fdd93eca90192339441ac584c68bea402939fd0c45585e4"),
         (127, "0e05d1ba09684c991a7f4ec723a5951989a45d3742ada58844b2fa60c111ae9f"),
@@ -64,33 +70,6 @@ class TrainReport:
     extract_fingerprint: str
     file_sha256: str
     created: bool
-
-
-def _directory(path: Path, *, allow_missing_leaf: bool = False) -> None:
-    for component in (*reversed(path.parents), path):
-        try:
-            info = component.lstat()
-        except FileNotFoundError:
-            if allow_missing_leaf and component == path:
-                return
-            raise
-        require(
-            stat.S_ISDIR(info.st_mode) and not component.is_junction(),
-            f"Недопустимый каталог {component}",
-        )
-
-
-def _regular(path: Path) -> bool:
-    _directory(path.parent)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    require(
-        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not path.is_junction(),
-        f"Недопустимый файл или ссылка {path}",
-    )
-    return True
 
 
 def _git_checks(root: Path) -> None:
