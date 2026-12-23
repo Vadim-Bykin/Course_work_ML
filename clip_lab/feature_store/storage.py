@@ -319,11 +319,7 @@ def _area(scope: str, modality: str, run_id: str, build: int) -> tuple[str, ...]
     return scope, modality
 
 
-def open_verified(ref: FeatureRef, expected: Expected) -> FeatureView:
-    """Открыть только явно закреплённую версию успешного исходного автора."""
-    if not isinstance(expected, Expected) or not isinstance(expected.plan, FeaturePlan):
-        raise IncompatibleVersion("Нужен независимый план")
-    plan, report = expected.plan, expected.report
+def _compatible(plan: FeaturePlan, ref: FeatureRef) -> None:
     if not isinstance(ref, FeatureRef) or (ref.scope, ref.modality, ref.compatibility_key) != (
         plan.scope,
         plan.modality,
@@ -332,6 +328,27 @@ def open_verified(ref: FeatureRef, expected: Expected) -> FeatureView:
         raise IncompatibleVersion("Нужна точная ссылка, совместимая с планом")
     if plan.pinned_version is not None and ref.feature_version != plan.pinned_version:
         raise IncompatibleVersion("В плане закреплена другая V")
+
+
+def _check_candidate(plan: FeaturePlan, ref: FeatureRef, owner: Producer) -> None:
+    """Без выдачи матрицы и без подтверждения автора. Только для сверки отчёта."""
+    _compatible(plan, ref)
+    if (owner.run_id, owner.build) != (ref.run_id, ref.build):
+        raise UnconfirmedOrigin("Чужой кандидат")
+    parts = _area(ref.scope, ref.modality, owner.run_id, owner.build)
+    directory = _directory(plan.root, *parts, ref.feature_version)
+    with _verify(directory, plan, ref):
+        raw = canonical(owner.receipt(ref.feature_version)) + b"\n"
+        if hashlib.sha256(raw).hexdigest() != ref.run_sha256:
+            raise UnconfirmedOrigin("Квитанция не соответствует запуску")
+
+
+def open_verified(ref: FeatureRef, expected: Expected) -> FeatureView:
+    """Открыть только явно закреплённую версию успешного исходного автора."""
+    if not isinstance(expected, Expected) or not isinstance(expected.plan, FeaturePlan):
+        raise IncompatibleVersion("Нужен независимый план")
+    plan, report = expected.plan, expected.report
+    _compatible(plan, ref)
     if (
         not isinstance(report, CreatorReport)
         or report.status != "completed"
@@ -377,11 +394,34 @@ def _winner(plan: FeaturePlan, producer: Producer, candidate: FeatureRef) -> Fea
     return ref
 
 
+@dataclass(slots=True)
+class _Publication:
+    run_id: str
+    build: int
+    plan: FeaturePlan
+    phase: str = "reserve"
+    batch: int | None = None
+    staging: Path | None = None
+    destination: Path | None = None
+
+    def track(self, batches: Iterable[EmbeddingBatch]) -> Iterable[EmbeddingBatch]:
+        iterator = iter(batches)
+        self.batch = 1
+        while True:
+            try:
+                item = next(iterator)
+            except StopIteration:
+                self.batch = None
+                return
+            yield item
+            self.batch += 1
+
+
 def publish(plan: FeaturePlan, batches: Iterable[EmbeddingBatch], producer: Producer) -> FeatureRef:
     """Создать новую версию. При коллизии науки подтвердить автора через lookup(V)."""
     if not isinstance(plan, FeaturePlan) or not isinstance(producer, Producer):
         raise IncompatibleVersion("Ожидаются FeaturePlan и Producer")
-    staging = destination = None
+    state = _Publication(producer.run_id, producer.build, plan)
     try:
         area = _area(plan.scope, plan.modality, producer.run_id, producer.build)
         if plan.scope == "pilot":
@@ -394,20 +434,24 @@ def publish(plan: FeaturePlan, batches: Iterable[EmbeddingBatch], producer: Prod
         unique = uuid4().hex
         attempt = staging_root / unique
         attempt.mkdir()
-        staging = attempt
+        state.staging = attempt
         pending = attempt / "pending"
         pending.mkdir()
-        candidate = _write_candidate(pending, plan, batches, producer)
+        state.phase = "write"
+        candidate = _write_candidate(pending, plan, state.track(batches), producer)
+        state.phase = "validate"
         if plan.pinned_version is not None and candidate.feature_version != plan.pinned_version:
             raise IncompatibleVersion("В плане закреплена другая V")
         source = _directory(plan.root, "staging", unique, "pending")
         with _verify(source, plan, candidate):
             pass
         target = _directory(plan.root, *area, create=True)
-        destination = target / candidate.feature_version
+        state.destination = destination = target / candidate.feature_version
+        state.phase = "rename"
         try:
             _rename(source, destination)
         except FileExistsError:
+            state.phase = "collision"
             winner = _winner(plan, producer, candidate)
             # Во время lookup состояние staging могло измениться.
             _directory(plan.root, "staging", unique, "pending")
@@ -418,14 +462,18 @@ def publish(plan: FeaturePlan, batches: Iterable[EmbeddingBatch], producer: Prod
                 (source / name).unlink()
             source.rmdir()
             candidate = winner
+        state.phase = "cleanup"
         attempt.rmdir()
         return candidate
-    except StoreError as exc:
-        exc.staging = staging
-        exc.destination = destination
-        raise
-    except Exception as exc:
-        error = StoreError(f"Ошибка публикации: {exc}")
-        error.staging = staging
-        error.destination = destination
+    except (KeyboardInterrupt, Exception) as exc:
+        error = (
+            exc
+            if isinstance(exc, (KeyboardInterrupt, StoreError))
+            else StoreError("Ошибка публикации")
+        )
+        error.staging = state.staging
+        error.destination = state.destination
+        error.publication = state
+        if error is exc:
+            raise
         raise error from exc
