@@ -1500,6 +1500,95 @@ def test_measurement_failure_after_publication(plan):
     assert doc["summary"] is None and not doc["features"]
 
 
+@pytest.mark.parametrize("inside", [True, False], ids=["inside", "outside"])
+@pytest.mark.parametrize(
+    "error_type,status,reason,code",
+    [
+        (MemoryError, "failed", "ram", 4),
+        (KeyboardInterrupt, "interrupted", "interrupt", 130),
+        (RuntimeError, "failed", "measurement", 5),
+    ],
+)
+def test_publication_error_context(plan, inside, error_type, status, reason, code):
+    from test_measurements import fake_cuda, run_once
+
+    run = before_build(plan, 2)
+    policy = meter.Policy("gallery_build", run.run_id, "conditions", 32, 0, 2)
+    published = []
+
+    def build(_):
+        ref = publish(plan.images, stream(plan.images), run.producer(2))
+        published.append(ref)
+        return meter.BuildResult(ref, 128)
+
+    cuda = fake_cuda()
+    cuda.max_memory_reserved.side_effect = error_type()
+    try:
+        run_once(policy, action=build, cuda=cuda)
+    except error_type as exc:
+        failure = exc
+        (ref,) = published
+        assert ref.run_id == run.run_id and ref.build == 2
+        (location(plan.images, ref) / "embeddings.npy").unlink()
+        if inside:
+            end = finish_run(run, failure=exc, published=ref)
+    else:
+        pytest.fail("Ожидался сбой измерителя после публикации")
+    if not inside:
+        end = finish_run(run, failure=failure, published=ref)
+
+    assert_denied(end)
+    doc = json.loads(end.path.read_bytes())
+    error = doc["error"]
+    assert (doc["status"], error["reason"], error["code"]) == (status, reason, code)
+    assert doc["features"] == run.report["features"] and doc["features"][0]["build"] == 1
+    assert doc["files"] == run.report["files"] and len(doc["files"]) == 4
+    assert len(doc["repeats"]) == 22 and doc["repeats"][:-1] == run.report["repeats"]
+    last = doc["repeats"][-1]
+    assert last == meter.failure_of(failure).partial.row() | dict(run_sha256=None)
+    assert last["status"] == "failed" and last["build"] == 2 and last["encoded_rows"] == 128
+    assert last["speed"] is None and doc["summary"] is None
+    with pytest.raises(UnconfirmedOrigin):
+        open_verified(ref, Expected(plan.images, None))
+    info = error["measurement"]
+    assert [issue["stage"] for issue in info["issues"]] == ["peak_reserved"]
+    assert "published" not in info
+    assert info["publication_error"] == "input"
+
+
+def test_publication_error_resource(plan, monkeypatch):
+    run = before_build(plan, 1)
+    ref = publish(plan.images, stream(plan.images), run.producer(1))
+
+    def deny(*args):
+        raise StoreError("Проверка кандидата") from OSError(errno.ENOSPC, "disk")
+
+    monkeypatch.setattr(storage, "_check_candidate", deny)
+    try:
+        raise partial_failure(run, 1, 128)
+    except MemoryError as exc:
+        end = finish_run(run, failure=exc, published=ref)
+    assert_denied(end)
+    error = end.report["error"]
+    assert error["reason"] == "ram" and error["code"] == 4
+    assert error["measurement"]["publication_error"] == "disk"
+
+
+def test_publication_error_interrupt(plan, monkeypatch):
+    run = before_build(plan, 1)
+    ref = publish(plan.images, stream(plan.images), run.producer(1))
+    interrupt = KeyboardInterrupt()
+
+    def stop(*args):
+        raise interrupt
+
+    monkeypatch.setattr(storage, "_check_candidate", stop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        finish_run(run, failure=partial_failure(run, 1, 128), published=ref)
+    assert caught.value is interrupt
+    assert_denied(run)
+
+
 def test_replace_before_interrupt(plan, monkeypatch):
     run = begin_run(plan)
     primary = PermissionError()

@@ -1148,6 +1148,7 @@ def _failed_measurement(
         # После сбоя в самом измерителе результат операции хранит вызывающая сторона.
         repeats = doc["effective"]["repeats"]
         build = len(rows) - int(last is not None) - repeats["image_batch"] - repeats["texts"] + 1
+        ambient = sys.exception()
         try:
             _require(
                 isinstance(published, FeatureRef)
@@ -1157,7 +1158,7 @@ def _failed_measurement(
             )
             storage._check_candidate(run.plan.images, published, run.producer(published.build))
         except (OSError, ValueError, MemoryError) as exc:
-            info["publication_error"] = _reason(exc, "verify")
+            info["publication_error"] = _reason(exc, "verify", stop=ambient)
         else:
             info["published"] = asdict(published)
     return info
