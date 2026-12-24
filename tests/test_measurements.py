@@ -729,7 +729,7 @@ def test_manager_validates_synthetic_cuda_series():
         runs._measurements(report)
 
 
-def test_failure_compatibility_and_manager_limit():
+def test_failure_compatibility_with_manager():
     from clip_lab.artifacts import runs
 
     plan = dict(
@@ -751,8 +751,9 @@ def test_failure_compatibility_and_manager_limit():
         )
     row = m.failure_of(exc.value).partial.row()
     assert row["encoded_rows"] is None
-    with pytest.raises(runs.ReportError, match="условия повтора"):
-        runs._repeat(plan, row | dict(run_sha256=None), 1)
+    runs._repeat(plan, row | dict(run_sha256=None), 1)
+    with pytest.raises(runs.ReportError, match="строки при сбое"):
+        runs._repeat(plan, row | dict(run_sha256=None, encoded_rows=129), 1)
 
 
 def test_clock_lost_during_api_failure():

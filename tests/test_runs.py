@@ -24,6 +24,7 @@ from clip_lab.artifacts.runs import (
 from clip_lab.clip_encoder import EmbeddingBatch
 from clip_lab.clip_encoder.validation import compare_scores
 from clip_lab.datasets.base import canonical, fingerprint
+from clip_lab.experiments import measurements as meter
 from clip_lab.feature_store import (
     Expected,
     FeaturePlan,
@@ -737,15 +738,21 @@ def test_stale_proof_and_missing_file(tmp_path):
         report.creator(refs[0])
 
 
-def test_reader_in_fresh_process(tmp_path):
+@pytest.mark.parametrize("pilot", [False, True])
+def test_reader_in_fresh_process(tmp_path, pilot):
     import subprocess
     import sys
 
-    args = setup(tmp_path, False)
-    run, _ = complete(RunPlan(**args))
+    args = setup(tmp_path, pilot)
+    plan = RunPlan(**args)
+    run, _ = complete(plan)
+    refusal = finish_run(begin_run(plan), failure=MemoryError())
+    assert_denied(refusal)
     for key in ("images", "texts"):
         feature = args[key]
-        source = inputs(tmp_path, key)
+        source = inputs(tmp_path, key, feature.scope)
+        if pilot and key == "images":
+            source["source"].update(dataset_id="bloodmnist_224", selection="first-by-id")
         source.pop("root")
         source["records"] = feature.records
         args[key] = source
@@ -757,17 +764,24 @@ def guard(event,args):
     if event=="open" and str(args[0]).endswith(blocked):
         raise AssertionError("Запрещённое чтение")
 sys.addaudithook(guard)
-from clip_lab.artifacts import RunPlan,read_completed
+from clip_lab.artifacts import ReportError,RunPlan,read_completed
 from clip_lab.feature_store import FeaturePlan
 data=json.load(sys.stdin)
 for key in ("images","texts"):
     data[key]=FeaturePlan(root=Path(sys.argv[1])/"features",**data[key])
-report=read_completed(RunPlan(**data),sys.argv[2])
-assert len(report.refs)==2
+plan=RunPlan(**data)
+report=read_completed(plan,sys.argv[2])
+assert len(report.refs)==(4 if plan.pilot else 2)
+try:
+    read_completed(plan,sys.argv[3])
+except ReportError:
+    pass
+else:
+    raise AssertionError("Допущен отказ")
 assert not set(sys.modules).intersection({"torch","transformers","clip_lab.clip_encoder"})
 """
     subprocess.run(
-        [sys.executable, "-c", program, str(tmp_path), run.run_id],
+        [sys.executable, "-c", program, str(tmp_path), run.run_id, refusal.run_id],
         input=canonical(args),
         check=True,
     )
@@ -1071,3 +1085,432 @@ def test_allocator_invariants(plan):
         end.path.write_bytes(canonical(doc) + b"\n")
         with pytest.raises(ReportError, match="VRAM"):
             read_completed(plan, end.run_id)
+
+
+def assert_denied(run):
+    assert run.path.read_bytes() == canonical(run.report) + b"\n"
+    with pytest.raises(ReportError):
+        read_completed(run.plan, run.run_id)
+
+
+def before_build(plan, build):
+    run = checkpoint(checkpoint(begin_run(plan), "checks", checks=checks(plan)), "measure")
+    for op in ("image_batch", "texts"):
+        for n in range(1, 11):
+            if n == 1:
+                with pytest.raises(ReportError):
+                    record_repeat(
+                        run, repeat(op, n) | dict(encoded_rows=0, status="failed", speed=None)
+                    )
+                assert_denied(run)
+            run = record_repeat(run, repeat(op, n))
+    for n in range(1, build):
+        ref = publish(plan.images, stream(plan.images), run.producer(n))
+        run = record_repeat(run, repeat("gallery_build", n), output=ref)
+    return run
+
+
+def partial_failure(run, n, encoded, vram=None):
+    policy = meter.Policy("gallery_build", run.run_id, "conditions", 32, 0, n)
+    partial = meter.Repeat(policy, None, None, (), vram or meter.Vram(), encoded, failed=True)
+    exc = MemoryError("SECRET C:/tmp")
+    issues = (meter.Issue("operation", exc), meter.Issue("join", PermissionError("SECRET")))
+    exc._measurement_failure = meter.Failure(partial, issues)
+    return exc
+
+
+@pytest.mark.parametrize("build,encoded", [(1, None), (3, 0), (1, 32), (3, 64), (1, 127), (3, 128)])
+def test_partial_gallery(plan, build, encoded):
+    run = before_build(plan, build)
+    exc = partial_failure(run, build, encoded)
+    row = meter.failure_of(exc).partial.row()
+    assert row["encoded_rows"] == encoded
+    for patch in (
+        *[dict(encoded_rows=x) for x in (-1, 129, False, True, 32.0, "32")],
+        dict(build=2),
+        dict(speed=1),
+        dict(run_sha256="a" * 64),
+        dict(allocated=20, reserved=1),
+    ):
+        with pytest.raises(ReportError):
+            record_repeat(run, row | patch)
+        assert_denied(run)
+    ref = publish(plan.images, stream(plan.images), run.producer(build))
+    with pytest.raises(ReportError):
+        record_repeat(run, row, output=ref)
+    with pytest.raises(ReportError):
+        record_repeat(run, repeat("gallery_build", build) | dict(encoded_rows=127), output=ref)
+    assert_denied(run)
+    run = record_repeat(run, row)
+    with pytest.raises(ReportError):
+        record_repeat(run, repeat("gallery_build", build + 1))
+    assert_denied(run)
+    end = finish_run(run, failure=exc, published=ref if encoded == 128 else None)
+    doc = end.report
+    assert doc["status"] == "failed" and doc["summary"] is None
+    assert doc["repeats"][-1] == row | dict(run_sha256=None)
+    assert len(doc["repeats"]) == 20 + build and len(doc["features"]) == build - 1
+    assert doc["error"]["reason"] == "ram" and b"SECRET" not in end.path.read_bytes()
+    info = doc["error"]["measurement"]
+    assert [i["stage"] for i in info["issues"]] == ["operation", "join"]
+    if encoded == 128:
+        assert info["published"]["run_sha256"] == ref.run_sha256
+        with pytest.raises(UnconfirmedOrigin):
+            open_verified(ref, Expected(plan.images, None))
+    assert_denied(end)
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_failure_without_checkpoint(plan, invalid):
+    run = before_build(plan, 1)
+    ref = publish(plan.images, stream(plan.images), run.producer(1))
+    exc = partial_failure(run, 1, 128, meter.Vram(19, 15) if invalid else meter.Vram())
+    end = finish_run(run, failure=exc, published=ref)
+    doc = end.report
+    assert doc["error"]["code"] == 4 and not doc["features"] and not doc["files"]
+    info = doc["error"]["measurement"]
+    assert info["published"]["run_sha256"] == ref.run_sha256
+    if invalid:
+        assert info["rejected_partial"]["readings"] == dict(
+            allocated=19, reserved=15, encoded_rows=128
+        )
+        assert len(doc["repeats"]) == 20
+    else:
+        assert doc["repeats"][-1] == meter.failure_of(exc).partial.row() | dict(run_sha256=None)
+    assert_denied(end)
+
+
+def corrupt_output(plan, refs, index):
+    feature = plan.slots()[index][0]
+    with (location(feature, refs[index]) / "embeddings.npy").open("ab") as stream:
+        stream.write(b"SECRET")
+
+
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_output_failure(plan, index, mismatch):
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    corrupt_output(plan, refs, index)
+    sha = ("0" if mismatch else "f") * 64
+    end = finish_run(run, refs=refs, summary=summary, parameters_after=sha)
+    assert_denied(end)
+    doc = end.report
+    assert doc["status"] == "failed" and doc["review_required"] is True
+    assert doc["checks"] == run.report["checks"] | dict(parameters_after=sha)
+    assert len(doc["repeats"]) == 23 and doc["repeats"] == run.report["repeats"]
+    assert doc["summary"] is None
+    assert [r["build"] for r in doc["features"]] == [i for i in range(4) if i != index]
+    assert len(doc["files"]) == 12
+    assert all(f"/{index}/" not in file["path"] for file in doc["files"])
+    err = doc["error"]
+    assert err["reason"] == ("parameter_mismatch" if mismatch else "input")
+    assert err["code"] == (5 if mismatch else 3)
+    assert err["outputs"] == [
+        dict(
+            modality=refs[index].modality,
+            build=index,
+            run_sha256=refs[index].run_sha256,
+            reason="input",
+            type="StoreError",
+        )
+    ]
+    assert b"SECRET" not in end.path.read_bytes() and str(plan.root) not in end.path.read_text()
+    for (feature, _), ref in zip(plan.slots(), refs, strict=True):
+        with pytest.raises(UnconfirmedOrigin):
+            open_verified(ref, Expected(feature, None))
+
+
+def test_unwritable_failure(plan, monkeypatch):
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    corrupt_output(plan, refs, 3)
+
+    def deny(*args):
+        raise OSError(errno.ENOSPC, "SECRET")
+
+    monkeypatch.setattr(runs.os, "replace", deny)
+    with pytest.raises(StoreError) as caught:
+        finish_run(run, refs=refs, summary=summary, parameters_after="0" * 64)
+    assert_denied(run)
+    exc = caught.value
+    assert exc.report_secondary == "disk"
+    assert exc.report_diagnostic["reason"] == "parameter_mismatch"
+    assert exc.report_diagnostic["outputs"][0]["build"] == 3
+    assert exc.report_diagnostic["code"] == 5
+    assert classify_error(exc, "verify") == 5
+    assert "SECRET" not in str(exc.__notes__)
+
+
+def test_output_interrupt(plan, monkeypatch):
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    corrupt_output(plan, refs, 0)
+    original = storage._check_candidate
+
+    def stop(feature, ref, owner):
+        if ref.build == 2:
+            raise KeyboardInterrupt()
+        return original(feature, ref, owner)
+
+    monkeypatch.setattr(storage, "_check_candidate", stop)
+    end = finish_run(run, refs=refs, summary=summary, parameters_after="0" * 64)
+    assert_denied(end)
+    doc = end.report
+    assert doc["status"] == "interrupted" and doc["error"]["code"] == 130
+    assert doc["error"]["violations"] == ["parameter_mismatch"]
+    assert [e["reason"] for e in doc["error"]["outputs"]] == ["input", "interrupt"]
+    assert [f["build"] for f in doc["features"]] == [1]
+    assert len(doc["repeats"]) == 23 and doc["checks"]["parameters_after"] == "0" * 64
+
+
+def block_cleanup(monkeypatch, exc, *, damage=None):
+    from pathlib import Path
+
+    original = Path.rmdir
+
+    def deny(path):
+        if path.name != ".writing":
+            return original(path)
+        if damage:
+            damage(path.parent / "report.json")
+        raise exc
+
+    monkeypatch.setattr(Path, "rmdir", deny)
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "interrupted"])
+def test_terminal_cleanup(tmp_path, monkeypatch, terminal):
+    plan = RunPlan(**setup(tmp_path, False))
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    failure = {"completed": None, "failed": MemoryError(), "interrupted": KeyboardInterrupt()}[
+        terminal
+    ]
+    block_cleanup(monkeypatch, PermissionError("SECRET C:/tmp"))
+    try:
+        if failure is not None:
+            raise failure
+    except (MemoryError, KeyboardInterrupt) as exc:
+        end = finish_run(run, failure=exc)
+    else:
+        end = finish_run(run, summary=summary, refs=refs)
+    assert end.report["status"] == terminal
+    assert end.path.read_bytes() == canonical(end.report) + b"\n"
+    assert len(end.warnings) == 1 and f"runs/{run.run_id}/.writing" in end.warnings[0]
+    assert "SECRET" not in end.warnings[0] and b".writing" not in end.path.read_bytes()
+    assert (end.path.parent / ".writing").is_dir()
+    if terminal == "completed":
+        assert read_completed(plan, run.run_id).report == end.report
+    else:
+        assert end.report["error"]["code"] == (4 if terminal == "failed" else 130)
+        assert_denied(end)
+    with pytest.raises(ReportError):
+        finish_run(end, failure=RuntimeError())
+    with pytest.raises(FileExistsError):
+        checkpoint(run, "verify")
+    assert end.path.read_bytes() == canonical(end.report) + b"\n"
+
+
+@pytest.mark.parametrize("initial", [True, False])
+def test_running_cleanup(plan, monkeypatch, initial):
+    uid = uuid4()
+    monkeypatch.setattr(runs, "uuid4", lambda: uid)
+    run = None if initial else begin_run(plan)
+    block_cleanup(monkeypatch, PermissionError())
+    with pytest.raises(PermissionError) as caught:
+        if initial:
+            begin_run(plan)
+        else:
+            checkpoint(run, "model")
+    exc = caught.value
+    assert classify_error(exc, "model") == 5 and exc.report_status == "running"
+    assert "не подтверждено" in str(exc.__notes__)
+    path = plan.root / "runs" / str(uid) / "report.json"
+    raw = path.read_bytes()
+    assert raw == canonical(json.loads(raw)) + b"\n"
+    assert json.loads(raw)["phase"] == ("preflight" if initial else "model")
+    assert (path.parent / ".writing").is_dir()
+    with pytest.raises(ReportError):
+        read_completed(plan, str(uid))
+
+
+def test_swap_and_cleanup(plan, monkeypatch):
+    run = begin_run(plan)
+    primary = PermissionError("swap")
+
+    def fail(*args):
+        raise primary
+
+    monkeypatch.setattr(runs.os, "replace", fail)
+    block_cleanup(monkeypatch, PermissionError("cleanup"))
+    with pytest.raises(PermissionError) as caught:
+        checkpoint(run, "model")
+    assert caught.value is primary and primary.report_status is None
+    assert ".writing" in str(primary.__notes__) and classify_error(primary, "model") == 5
+    assert_denied(run)
+
+
+@pytest.mark.parametrize("fault", ["bytes", "candidate", "valid_substitute"])
+def test_recheck_after_cleanup(tmp_path, monkeypatch, fault):
+    plan = RunPlan(**setup(tmp_path, False))
+    run, summary = ready(plan)
+    refs = publish_all(run)
+
+    def damage(path):
+        if fault == "bytes":
+            path.write_bytes(b"{")
+        elif fault == "candidate":
+            corrupt_output(plan, refs, 1)
+        else:
+            doc = json.loads(path.read_bytes())
+            doc["limitations"] = ["file_cache"]
+            path.write_bytes(canonical(doc) + b"\n")
+
+    block_cleanup(monkeypatch, PermissionError(), damage=damage)
+    with pytest.raises(ReportError) as caught:
+        finish_run(run, refs=refs, summary=summary)
+    assert classify_error(caught.value, "verify") == 3
+    assert caught.value.report_status == ("completed" if fault == "candidate" else None)
+    if fault == "valid_substitute":
+        assert read_completed(plan, run.run_id).report["limitations"] == ["file_cache"]
+    else:
+        with pytest.raises(ReportError):
+            read_completed(plan, run.run_id)
+
+
+@pytest.mark.parametrize(
+    "exc,code",
+    [
+        (KeyboardInterrupt(), 130),
+        (MemoryError(), 4),
+        (OSError(errno.ENOSPC, "disk"), 4),
+        (torch.cuda.OutOfMemoryError(), 4),
+    ],
+)
+def test_cleanup_after_commit(tmp_path, monkeypatch, exc, code):
+    plan = RunPlan(**setup(tmp_path, False))
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    block_cleanup(monkeypatch, exc)
+    with pytest.raises(type(exc)) as caught:
+        finish_run(run, refs=refs, summary=summary)
+    assert caught.value is exc and classify_error(exc, "verify") == code
+    assert exc.report_status == "completed" and "completed" in str(exc.__notes__)
+    assert run.path.read_bytes() == canonical(read_completed(plan, run.run_id).report) + b"\n"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_interrupt_after_replace(tmp_path, monkeypatch, failure):
+    plan = RunPlan(**setup(tmp_path, False))
+    run, summary = ready(plan)
+    refs = publish_all(run)
+    swap = runs.os.replace
+
+    def stop(source, path):
+        swap(source, path)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(runs.os, "replace", stop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        finish_run(run, refs=refs, summary=summary, failure=MemoryError() if failure else None)
+    raw = run.path.read_bytes()
+    status = "failed" if failure else "completed"
+    assert caught.value.report_status == json.loads(raw)["status"] == status
+    assert classify_error(caught.value, "write") == 130
+    assert status in str(caught.value.__notes__)
+    if failure:
+        with pytest.raises(ReportError):
+            read_completed(plan, run.run_id)
+    else:
+        assert read_completed(plan, run.run_id).report == json.loads(raw)
+    with pytest.raises(ReportError):
+        finish_run(run, failure=RuntimeError())
+    assert run.path.read_bytes() == raw
+
+
+def test_competing_writer(plan, monkeypatch):
+    run = begin_run(plan)
+    swap = runs.os.replace
+    lock = run.path.parent / ".writing"
+
+    def compete(source, path):
+        with pytest.raises(FileExistsError):
+            checkpoint(run, "checks")
+        assert lock.is_dir()
+        assert_denied(run)
+        swap(source, path)
+
+    monkeypatch.setattr(runs.os, "replace", compete)
+    updated = checkpoint(run, "model")
+    assert not lock.exists()
+    with pytest.raises(ReportError, match="устаревшая"):
+        checkpoint(run, "checks")
+    assert_denied(updated)
+
+
+def test_replaced_lock(plan, monkeypatch):
+    run = begin_run(plan)
+    lock = run.path.parent / ".writing"
+    swap = runs.os.replace
+
+    def substitute(source, path):
+        swap(source, path)
+        lock.rename(lock.with_name("old"))
+        lock.mkdir()
+
+    monkeypatch.setattr(runs.os, "replace", substitute)
+    with pytest.raises(ReportError, match="подмена") as caught:
+        checkpoint(run, "model")
+    assert lock.is_dir() and caught.value.report_status == "running"
+    assert json.loads(run.path.read_bytes())["phase"] == "model"
+    with pytest.raises(ReportError):
+        read_completed(plan, run.run_id)
+
+
+def test_measurement_failure_after_publication(plan):
+    from test_measurements import fake_cuda, run_once
+
+    run = before_build(plan, 1)
+    policy = meter.Policy("gallery_build", run.run_id, "conditions", 32, 0, 1)
+    published = []
+
+    def build(_):
+        ref = publish(plan.images, stream(plan.images), run.producer(1))
+        published.append(ref)
+        return meter.BuildResult(ref, 128)
+
+    cuda = fake_cuda()
+    cuda.max_memory_reserved.side_effect = PermissionError("SECRET")
+    with pytest.raises(PermissionError) as caught:
+        run_once(policy, action=build, values=(20, PermissionError("SECRET")), cuda=cuda)
+    failure = caught.value
+    row = meter.failure_of(failure).partial.row()
+    assert row["ram_errors"] == [] and row["peak_reserved"] is None
+    run = record_repeat(run, row)
+    assert_denied(run)
+    end = finish_run(run, failure=failure, published=published[0])
+    assert_denied(end)
+    doc = end.report
+    assert doc["error"]["reason"] == "measurement" and b"SECRET" not in end.path.read_bytes()
+    info = doc["error"]["measurement"]
+    assert [i["stage"] for i in info["issues"]] == ["final", "peak_reserved"]
+    assert info["published"]["run_sha256"] == published[0].run_sha256
+    assert doc["repeats"][-1] == row | dict(run_sha256=None)
+    assert doc["summary"] is None and not doc["features"]
+
+
+def test_replace_before_interrupt(plan, monkeypatch):
+    run = begin_run(plan)
+    primary = PermissionError()
+
+    def deny(*args):
+        raise primary
+
+    monkeypatch.setattr(runs.os, "replace", deny)
+    block_cleanup(monkeypatch, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as caught:
+        checkpoint(run, "model")
+    assert caught.value.__context__ is primary
+    assert caught.value.report_status is None and classify_error(caught.value, "write") == 130
+    assert_denied(run)

@@ -1,5 +1,6 @@
 """B2. Независимые суммы и малые входы без разметки."""
 
+import errno
 import hashlib
 import json
 import stat
@@ -10,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from clip_lab.artifacts import classify_error
 from clip_lab.datasets import DatasetError, storage
 from clip_lab.datasets import pilot_input as gate
 
@@ -161,8 +163,10 @@ def test_bad_schema(tree, name, changes):
     pin = update(tree, name, **changes)
     if name == EXTRACT:
         pin = update(tree, PROFILE, verified_part_sha256=pin)
-    with pytest.raises(DatasetError):
+    with pytest.raises(DatasetError) as caught:
         metadata(pin)
+    bad_input = name == EXTRACT or bool(changes.keys() & {"model_config", "verified_part"})
+    assert classify_error(caught.value, "config") == (3 if bad_input else 2)
 
 
 @pytest.mark.parametrize("name", [PROFILE, EXTRACT])
@@ -173,8 +177,50 @@ def test_bad_schema(tree, name, changes):
 def test_json(tree, name, bad):
     pin = make_inputs(tree)
     (tree / name).write_bytes(bad)
-    with pytest.raises(DatasetError, match="Повтор|число"):
+    with pytest.raises(DatasetError, match="Повтор|число") as caught:
         metadata(pin)
+    assert classify_error(caught.value, "config") == (2 if name == PROFILE else 3)
+
+
+@pytest.mark.parametrize("name", [PROFILE, EXTRACT])
+def test_syntax_and_pin(tree, name):
+    pin = make_inputs(tree)
+    update(tree, PROFILE, batch_size=31)
+    with pytest.raises(DatasetError, match="H профиля") as caught:
+        metadata(pin)
+    assert classify_error(caught.value, "config") == 3
+    pin = make_inputs(tree)
+    (tree / name).write_bytes(b"{")
+    with pytest.raises(DatasetError) as caught:
+        metadata(pin)
+    assert caught.value.__cause__ is not None
+    assert classify_error(caught.value, "config") == (2 if name == PROFILE else 3)
+
+
+@pytest.mark.parametrize(
+    "exc,code",
+    [
+        (PermissionError(), 3),
+        (OSError(errno.ENOSPC, "disk"), 4),
+        (MemoryError(), 4),
+        (KeyboardInterrupt(), 130),
+    ],
+)
+def test_profile_error_priority(tree, monkeypatch, exc, code):
+    pin = make_inputs(tree)
+
+    def deny(path):
+        assert path == tree / PROFILE
+        raise exc
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    with pytest.raises((DatasetError, MemoryError, KeyboardInterrupt)) as caught:
+        metadata(pin)
+    cause = caught.value
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+    assert cause is exc
+    assert classify_error(caught.value, "config") == classify_error(exc, "config") == code
 
 
 @pytest.mark.parametrize("ending", [b"", b"\r\n", b"\n\n", b" \n"])
@@ -270,6 +316,8 @@ def test_inputs(tree, monkeypatch, name, fault):
             simulate_stat(monkeypatch, file, stat.ST_NLINK, 2)
     with pytest.raises(DatasetError) as caught:
         next(read(tree, pin))
+    expected = 2 if name == PROFILE and fault == "damaged" else 3
+    assert classify_error(caught.value, "config") == expected
     if fault == "damaged" and name in (CSV, NPY):
         assert "SHA-256 файла" in str(caught.value)
 

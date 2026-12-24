@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import statistics
+import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -18,6 +19,8 @@ from typing import Literal
 from uuid import uuid4
 
 from clip_lab.datasets.base import DatasetError, canonical, fingerprint
+from clip_lab.datasets.pilot_input import ProfileError
+from clip_lab.experiments.measurements import Failure, failure_of
 from clip_lab.feature_store import (
     CorruptVersion,
     CreatorReport,
@@ -536,7 +539,6 @@ def _repeat(plan: dict, row: dict, index: int) -> None:
                 "units",
                 "batch_size",
                 "build",
-                "encoded_rows",
             )
         ],
         [
@@ -547,11 +549,15 @@ def _repeat(plan: dict, row: dict, index: int) -> None:
             units,
             plan["batch_size"],
             n if build else None,
-            units if build else None,
         ],
         "условия повтора",
     )
     _require(row["cache"] == ("fresh" if build else "ram"), "кэш")
+    encoded = row["encoded_rows"]
+    if build and row["status"] == "failed":
+        _require(encoded is None or (_int(encoded) and encoded <= units), "строки при сбое")
+    else:
+        _same(encoded, units if build else None, "закодированные строки")
     if build and row["status"] == "completed":
         _require(_hex(row["run_sha256"]), "квитанция повтора")
     else:
@@ -721,16 +727,18 @@ _REASONS = {
 }
 
 
-def _chain(exc: BaseException) -> list[BaseException]:
+def _chain(exc: BaseException, stop: BaseException | None = None) -> list[BaseException]:
     chain = []
     while exc is not None and all(exc is not e for e in chain):
         chain.append(exc)
+        if exc.__cause__ is None and exc.__context__ is stop:
+            break
         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return chain
 
 
-def _reason(exc: BaseException, phase: str) -> str:
-    chain = _chain(exc)
+def _reason(exc: BaseException, phase: str, *, stop: BaseException | None = None) -> str:
+    chain = _chain(exc, stop)
     if any(isinstance(e, KeyboardInterrupt) for e in chain):
         return "interrupt"
     for e in reversed(chain):
@@ -753,6 +761,17 @@ def _reason(exc: BaseException, phase: str) -> str:
             return "timeout"
     if any(isinstance(e, OSError) and getattr(e, "_report_write", False) for e in chain):
         return "write"
+    diagnostic = getattr(exc, "report_diagnostic", None)
+    if (
+        isinstance(diagnostic, dict)
+        and diagnostic.get("reason") == "parameter_mismatch"
+        and getattr(exc, "report_secondary", None)
+    ):
+        return "parameter_mismatch"
+    if any(isinstance(e, ProfileError) for e in chain):
+        return "configuration"
+    if phase == "config" and any(isinstance(e, OSError) for e in chain):
+        return "input"
     if any(
         isinstance(e, (CorruptVersion, IncompatibleVersion, UnconfirmedOrigin, DatasetError))
         for e in chain
@@ -781,6 +800,7 @@ class Run:
     plan: RunPlan
     run_id: str
     _raw: bytes = field(repr=False)
+    warnings: tuple[str, ...] = ()
 
     @property
     def report(self) -> dict:
@@ -826,13 +846,55 @@ def _writing_report() -> Iterator[None]:
         raise
 
 
-def _save(plan: RunPlan, doc: dict, previous: bytes | None) -> Run:
+def _own_lock(run: Run, lock: Path, owner: os.stat_result) -> None:
+    _path(run.plan, run.run_id)
+    info = lock.lstat()
+    _require(
+        stat.S_ISDIR(info.st_mode)
+        and not lock.is_junction()
+        and not lock.is_symlink()
+        and os.path.samestat(owner, info),
+        "подмена блокировки",
+    )
+
+
+def _note_snapshot(exc: BaseException, run: Run, status: str) -> None:
+    """Свидетельство о байтах для CLI. Само по себе не даёт допуска."""
+    relative = run.path.relative_to(run.plan.root).as_posix()
+    exc.report_status = None
+    try:
+        if _read(run.plan, run.run_id) == run._raw:
+            exc.report_status = status
+    except Exception as check:
+        exc.add_note(f"Повторное чтение — {_reason(check, 'verify')}.")
+    if exc.report_status is None:
+        exc.add_note(f"Запрошенный снимок не подтверждён ({relative}).")
+    else:
+        exc.add_note(f"На диске точный снимок {status} ({relative}).")
+        if status == "running":
+            exc.add_note("Завершение не подтверждено. Продолжение записи остановлено.")
+
+
+def _save(
+    plan: RunPlan,
+    doc: dict,
+    previous: bytes | None,
+    *,
+    authors: Mapping[str, RunPlan] | None = None,
+) -> Run:
     uid = doc["run_id"]
     path = _path(plan, uid)
     raw = canonical(doc) + b"\n"
+    run = Run(plan, uid, raw)
+    status = doc["status"]
     lock = path.parent / ".writing"
+    relative = lock.relative_to(plan.root).as_posix()
+    # При вызове из except исходный сбой не является причиной ошибки rmdir.
+    ambient = sys.exception()
     with _writing_report():
         lock.mkdir()
+        owner = lock.lstat()
+    replacing = False
     try:
         if previous is not None:
             current = _read(plan, uid)
@@ -847,11 +909,46 @@ def _save(plan: RunPlan, doc: dict, previous: bytes | None) -> Run:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
+            _own_lock(run, lock, owner)
+            replacing = True
             os.replace(stream.name, path)
-    finally:
-        with _writing_report():
+    except BaseException as primary:
+        try:
+            _own_lock(run, lock, owner)
             lock.rmdir()
-    return Run(plan, uid, raw)
+        except KeyboardInterrupt as interrupt:
+            interrupt.add_note(f"До прерывания очистки {relative} — {_error_type(primary)}.")
+            if replacing and raw != previous:
+                _note_snapshot(interrupt, run, status)
+            raise
+        except Exception as cleanup:
+            primary.add_note(f"Не снята блокировка {relative} ({_error_type(cleanup)}).")
+        if replacing and raw != previous:
+            _note_snapshot(primary, run, status)
+        raise
+
+    # Снимок заменён. Отсюда нельзя инициировать повторную запись.
+    try:
+        _own_lock(run, lock, owner)
+        try:
+            with _writing_report():
+                lock.rmdir()
+        except OSError as cleanup:
+            if status == "running" or _reason(cleanup, "write", stop=ambient) != "write":
+                cleanup.add_note(f"Ошибка очистки {relative}.")
+                raise
+            run = Run(plan, uid, raw, (f"Не удалось удалить блокировку {relative}.",))
+        if status == "completed":
+            confirmed = read_completed(plan, uid, authors=authors)
+            _require(confirmed._raw == raw, "подмена завершённого снимка")
+        elif status != "running":
+            _require(_read(plan, uid) == raw, "подмена снимка отказа")
+    except (Exception, KeyboardInterrupt) as exc:
+        _note_snapshot(exc, run, status)
+        for warning in run.warnings:
+            exc.add_note(warning)
+        raise
+    return run
 
 
 def begin_run(plan: RunPlan, *, retry_of: str | None = None) -> Run:
@@ -912,7 +1009,11 @@ def record_repeat(run: Run, repeat: dict, *, output: FeatureRef | None = None) -
     row["run_sha256"] = None
     if output is not None:
         _require(
-            isinstance(output, FeatureRef) and output.build == row["number"], "номер построения"
+            row.get("status") == "completed"
+            and row.get("operation") == "gallery_build"
+            and isinstance(output, FeatureRef)
+            and output.build == row.get("number"),
+            "квитанция и номер построения",
         )
         storage._check_candidate(run.plan.images, output, run.producer(output.build))
         row["run_sha256"] = output.run_sha256
@@ -996,6 +1097,72 @@ def _diagnostic(
     )
 
 
+_MEASUREMENT_STAGES = frozenset(
+    "prepare thread cuda baseline t0 operation synchronize t1 final internal clock worker "
+    "stop start wait join peak_allocated peak_reserved output validation".split()
+)
+
+
+def _failed_measurement(
+    run: Run, doc: dict, detail: Failure | None, published: FeatureRef | None
+) -> dict:
+    """Дополнить только отказ. Некорректные показания не становятся повтором D09."""
+    rows = doc["repeats"]
+    last = rows[-1] if rows and rows[-1]["status"] == "failed" else None
+    info = {}
+    if detail is not None and detail.partial.policy.attempt != run.run_id:
+        info["rejected_partial"] = {"reason": "other_attempt"}
+    elif detail is not None:
+        partial = detail.partial
+        info["issues"] = [
+            dict(
+                stage=i.stage if i.stage in _MEASUREMENT_STAGES else "unknown",
+                type=_error_type(i.error),
+                reason=_reason(i.error, "measure"),
+            )
+            for i in detail.issues
+        ]
+        try:
+            _require(partial.failed, "статус D09")
+            row = partial.row() | {"run_sha256": None}
+            if last is None:
+                _repeat(doc["effective"], row, len(rows))
+                rows.append(row)
+                last = row
+            else:
+                _same(row, last, "частичный повтор")
+        except (ValueError, TypeError, OverflowError) as exc:
+            info["rejected_partial"] = dict(
+                type=_error_type(exc),
+                readings={
+                    k: v
+                    for k, v in dict(
+                        asdict(partial.vram),
+                        encoded_rows=partial.encoded_rows,
+                        duration_ns=partial.duration_ns,
+                    ).items()
+                    if _int(v)
+                },
+            )
+    if published is not None:
+        # После сбоя в самом измерителе результат операции хранит вызывающая сторона.
+        repeats = doc["effective"]["repeats"]
+        build = len(rows) - int(last is not None) - repeats["image_batch"] - repeats["texts"] + 1
+        try:
+            _require(
+                isinstance(published, FeatureRef)
+                and 1 <= build <= repeats["gallery_build"]
+                and published.build == build,
+                "публикация при сбое",
+            )
+            storage._check_candidate(run.plan.images, published, run.producer(published.build))
+        except (OSError, ValueError, MemoryError) as exc:
+            info["publication_error"] = _reason(exc, "verify")
+        else:
+            info["published"] = asdict(published)
+    return info
+
+
 def finish_run(
     run: Run,
     *,
@@ -1005,11 +1172,16 @@ def finish_run(
     summary: dict | None = None,
     limitations: Sequence[str] = (),
     failure: BaseException | None = None,
+    published: FeatureRef | None = None,
     authors: Mapping[str, RunPlan] | None = None,
 ) -> Run:
     """Завершить попытку. Для пилота parameters_after поступает из verify после серии D09."""
     doc = run.report
     _require(doc["status"] == "running", "завершённая попытка")
+    _require(
+        published is None or (failure is not None and doc["phase"] == "measure" and run.plan.pilot),
+        "диагностическая публикация",
+    )
     if checks is not None:
         _set_checks(doc, checks)
     if parameters_after is not None:
@@ -1024,6 +1196,7 @@ def finish_run(
     doc["limitations"] = list(limitations)
     _limitations(doc["limitations"])
     # При несовпадении SHA сохраняем также переданные выходы для разбора без допуска.
+    output_errors: list[tuple[FeatureRef, BaseException]] = []
     preserve_outputs = parameters_after is not None and bool(refs)
     if failure is None and (not violations or preserve_outputs):
         _require(doc["phase"] == "verify", "нужна фаза verify")
@@ -1037,9 +1210,19 @@ def finish_run(
         doc["features"] = [
             dict(asdict(r), role="created" if r.run_id == run.run_id else "reused") for r in refs
         ]
-        doc["files"] = _outputs(run.plan, doc, authors or {}, {run.run_id})
-        doc["summary"] = summary
-        if violations and summary is not None:
+        doc["files"] = _outputs(
+            run.plan,
+            doc,
+            authors or {},
+            {run.run_id},
+            errors=output_errors if run.plan.pilot else None,
+        )
+        if output_errors:
+            # Проверку прерываем при нехватке ресурсов или KeyboardInterrupt.
+            failure = output_errors[-1][1]
+        else:
+            doc["summary"] = summary
+        if violations and doc["summary"] is not None:
             _measurements(doc)
     if failure is not None or violations:
         reason = _reason(failure, doc["phase"]) if failure is not None else violations[0]
@@ -1048,21 +1231,50 @@ def finish_run(
         doc.update(
             status="interrupted" if reason == "interrupt" else "failed",
             error=_diagnostic(run, doc["phase"], reason, violations, failure),
-            review_required=bool(violations),
+            review_required=bool(violations or output_errors),
         )
+        if output_errors:
+            doc["error"]["outputs"] = [
+                dict(
+                    modality=ref.modality,
+                    build=ref.build,
+                    run_sha256=ref.run_sha256,
+                    reason=_reason(error, "verify"),
+                    type=_error_type(error),
+                )
+                for ref, error in output_errors
+            ]
+        if failure is not None and doc["phase"] == "measure":
+            detail = failure_of(failure)
+            if detail is not None or published is not None:
+                doc["error"]["measurement"] = _failed_measurement(run, doc, detail, published)
     else:
         doc["status"] = "completed"
     doc["finished_utc"] = _utc()
     _require(_time(doc["finished_utc"]) >= _time(doc["started_utc"]), "порядок времени")
     if doc["status"] == "completed":
         _completed(run.plan, run.run_id, doc)
+    ambient = sys.exception()
     try:
-        return _save(run.plan, doc, run._raw)
-    except Exception as secondary:
-        if failure is None or isinstance(secondary, ReportError):
+        return _save(run.plan, doc, run._raw, authors=authors)
+    except (Exception, KeyboardInterrupt) as secondary:
+        if doc["error"] is None:
             raise
-        failure.add_note("Записать итоговый отчёт не удалось.")
-        raise failure from failure.__cause__
+        if (
+            isinstance(secondary, (ReportError, KeyboardInterrupt))
+            or getattr(secondary, "report_status", None) is not None
+        ):
+            secondary.report_diagnostic = doc["error"]
+            raise
+        primary = failure if failure is not None else secondary
+        primary.report_diagnostic = doc["error"]
+        primary.report_secondary = _reason(secondary, "write", stop=ambient)
+        primary.add_note(
+            f"Итог не подтверждён ({doc['error']['reason']}). Запись — {primary.report_secondary}."
+        )
+        if primary is secondary:
+            raise
+        raise primary from primary.__cause__
 
 
 def _limitations(values: list[str]) -> None:
@@ -1171,13 +1383,19 @@ def _ref(entry: dict) -> FeatureRef:
 
 
 def _outputs(
-    plan: RunPlan, doc: dict, authors: Mapping[str, RunPlan], seen: set[str]
+    plan: RunPlan,
+    doc: dict,
+    authors: Mapping[str, RunPlan],
+    seen: set[str],
+    *,
+    errors: list[tuple[FeatureRef, BaseException]] | None = None,
 ) -> list[dict]:
     uid = doc["run_id"]
     slots = plan.slots()
     entries = doc["features"]
     _require(type(entries) is list and len(entries) == len(slots), "состав версий")
     files = []
+    verified = []
     confirmed = {}
     reused = {ref.modality: ref for ref in plan.reuse}
     for (feature, build), entry in zip(slots, entries, strict=True):
@@ -1200,14 +1418,27 @@ def _outputs(
             proof = confirmed[ref.run_id]._proof(ref)
             with open_verified(ref, Expected(feature, proof)):
                 pass
-        else:
-            _require(
-                entry["role"] == "created" and ref.run_id == uid and ref.build == build,
-                "создатель и построение",
-            )
-            owner = Producer(uid, build, doc["started_utc"], doc["code"]["revision"])
+            files.extend(_files(plan.root, feature, ref))
+            continue
+        _require(
+            entry["role"] == "created" and ref.run_id == uid and ref.build == build,
+            "создатель и построение",
+        )
+        owner = Producer(uid, build, doc["started_utc"], doc["code"]["revision"])
+        try:
             storage._check_candidate(feature, ref, owner)
-        files.extend(_files(plan.root, feature, ref))
+            files.extend(_files(plan.root, feature, ref))
+        except (OSError, ValueError, MemoryError, KeyboardInterrupt) as exc:
+            # Только при завершении пилота. Читатель и проверка авторов всегда строгие.
+            if errors is None:
+                raise
+            errors.append((ref, exc))
+            if _reason(exc, "verify") != "input":
+                break
+        else:
+            verified.append(entry)
+    if errors:
+        doc["features"] = verified
     return files
 
 

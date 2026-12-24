@@ -99,6 +99,10 @@ def _check_context(metadata: PilotMetadata) -> None:
             require(_regular(path), f"Нет файла {path}")
 
 
+class ProfileError(DatasetError):
+    """Синтаксис или параметры профиля, независимо от фазы вызывающей стороны."""
+
+
 def _unique(items: list[tuple[str, object]]) -> dict:
     obj = dict(items)
     require(len(obj) == len(items), "Повтор ключа JSON")
@@ -114,13 +118,17 @@ def _snapshot(name: str) -> tuple[bytes, dict]:
     with diagnostic(name):
         require(_regular(path), f"Нет файла {name}")
         raw = path.read_bytes()
-        value = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_unique,
-            parse_float=_invalid_number,
-            parse_constant=_invalid_number,
-        )
-        require(type(value) is dict, "Ожидается объект JSON")
+        try:
+            value = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_unique,
+                parse_float=_invalid_number,
+                parse_constant=_invalid_number,
+            )
+            require(type(value) is dict, "Ожидается объект JSON")
+        except (ValueError, RecursionError) as exc:
+            error = ProfileError if name == _CONFIG else DatasetError
+            raise error(f"Ошибка JSON — {exc}") from exc
         return raw, value
 
 
@@ -132,6 +140,17 @@ def _sha(value: object, field: str) -> str:
 def _profile(pin: str) -> dict:
     _, p = _snapshot(_CONFIG)
     require(fingerprint(p) == _sha(pin, "профиля"), "H профиля")
+    for key, path in (("model_config", "configs/model.json"), ("verified_part", _OUTPUT)):
+        if key in p:
+            require(p[key] == path, "Подмена пути профиля")
+    try:
+        _validate_profile(p)
+    except DatasetError as exc:
+        raise ProfileError(str(exc)) from exc
+    return p
+
+
+def _validate_profile(p: dict) -> None:
     require(
         set(p)
         == set(
@@ -145,8 +164,6 @@ def _profile(pin: str) -> dict:
         type(p["schema_version"]) is int
         and p["schema_version"] == 1
         and (p["series"], p["protocol"], p["controls"]) == ("E0", "pilot-v1", "e1.2-v1")
-        and p["model_config"] == "configs/model.json"
-        and p["verified_part"] == _OUTPUT
         and (p["dataset_id"], p["split"]) == (_DATASET, "train")
         and p["selection"] == "first-by-id"
         and p["seed"] is None
@@ -172,7 +189,6 @@ def _profile(pin: str) -> dict:
     )
     for key in ("verified_part_sha256", "ids_sha256", "tail_ids_sha256"):
         _sha(p[key], key)
-    return p
 
 
 def verify_pilot_metadata(*, expected_profile_sha256: str) -> PilotMetadata:
