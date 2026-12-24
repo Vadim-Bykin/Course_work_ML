@@ -279,6 +279,13 @@ class Repeat:
         )
 
 
+class _ControlRepeat(Repeat):
+    """Контроль X не имеет показаний RAM и не входит в серии D09."""
+
+    def _ram(self) -> dict:
+        return {}
+
+
 @dataclass(frozen=True, slots=True)
 class Measurements[T]:
     repeat: Repeat
@@ -309,9 +316,20 @@ def _next_deadline(t0: int, at: int) -> int:
     return t0 + ((at - t0) // _STEP + 1) * _STEP
 
 
-class _Sampler:
-    def __init__(self, clock: Callable[[], int], ram: Callable[[], int]):
+class _Timer:
+    def __init__(self, clock: Callable[[], int]):
         self.clock = clock
+        self.t0: int | None = None
+        self.t1: int | None = None
+        self.issues: list[Issue] = []
+
+    def now(self) -> int:
+        return _integer(self.clock(), "Время, нс")
+
+
+class _Sampler(_Timer):
+    def __init__(self, clock: Callable[[], int], ram: Callable[[], int]):
+        super().__init__(clock)
         self.ram = ram
         self.ready = threading.Event()
         self.start = threading.Event()
@@ -319,15 +337,9 @@ class _Sampler:
         self.done = threading.Event()
         self._closing = False
         self.thread = threading.Thread(target=self._poll, name="clip-lab-ram")
-        self.t0: int | None = None
-        self.t1: int | None = None
         self.baseline: _Reading | None = None
         self.final: _Reading | None = None
         self.internal: list[_Reading] = []
-        self.issues: list[Issue] = []
-
-    def now(self) -> int:
-        return _integer(self.clock(), "Время, нс")
 
     def read(self, kind: Kind) -> _Reading | None:
         try:
@@ -446,34 +458,56 @@ def measure[I, T](
     cuda: Cuda | None = None,
 ) -> Measurements[T]:
     """Выполнить один повтор. Результат и запись доступны после остановки опроса."""
+    return _run(operation, inputs, policy, clock, ram, cuda, sample_ram=True)
+
+
+def _run[I, T](
+    operation: Callable[[I], T],
+    inputs: I,
+    policy: Policy,
+    clock: Callable[[], int],
+    ram: Callable[[], int] | None,
+    cuda: Cuda | None,
+    *,
+    sample_ram: bool,
+) -> Measurements[T]:
     if not callable(operation) or not isinstance(policy, Policy):
         raise TypeError("Нужны операция и Policy")
     if not MEASUREMENT_WINDOW.acquire(blocking=False):
         raise RuntimeError("Окно измерений уже занято")
     try:
+        sampler = None
         try:
-            sampler = _Sampler(clock, ram if ram is not None else WorkingSet())
+            if sample_ram:
+                sampler = _Sampler(clock, ram if ram is not None else WorkingSet())
         except BaseException as exc:
             partial = Repeat(policy, None, None, (), Vram(), None, failed=True)
             vars(exc)["_measurement_failure"] = Failure(partial, (Issue("prepare", exc),))
             raise
-        return _measure(operation, inputs, policy, sampler, cuda)
+        return _measure(operation, inputs, policy, clock, sampler, cuda)
     finally:
         MEASUREMENT_WINDOW.release()
 
 
 def _measure[I, T](
-    operation: Callable[[I], T], inputs: I, policy: Policy, sampler: _Sampler, cuda: Cuda | None
+    operation: Callable[[I], T],
+    inputs: I,
+    policy: Policy,
+    clock: Callable[[], int],
+    sampler: _Sampler | None,
+    cuda: Cuda | None,
 ) -> Measurements[T]:
+    timer = sampler if sampler is not None else _Timer(clock)
     device = policy.cuda_index
     vram = Vram()
     reset = False
     result = None
-    issues = sampler.issues
+    issues = timer.issues
     stage = "thread"
     try:
-        sampler.thread.start()
-        sampler.ready.wait()
+        if sampler is not None:
+            sampler.thread.start()
+            sampler.ready.wait()
         if device is not None:
             stage = "cuda"
             if cuda is None:
@@ -485,12 +519,16 @@ def _measure[I, T](
             vram = replace(vram, reserved=_integer(cuda.memory_reserved(device), "reserved"))
             if vram.allocated > vram.reserved:
                 raise ValueError("Исходное allocated превышает reserved")
-        stage = "baseline"
-        sampler.baseline = sampler.read("baseline")
+        if sampler is not None:
+            stage = "baseline"
+            sampler.baseline = sampler.read("baseline")
         if not issues:
             stage = "t0"
-            sampler.t0 = sampler.now()
-            sampler.start.set()
+            if sampler is None:
+                timer.t0 = timer.now()
+            else:
+                sampler.t0 = sampler.now()
+                sampler.start.set()
             try:
                 result = operation(inputs)
             except BaseException as exc:
@@ -501,15 +539,17 @@ def _measure[I, T](
                 except BaseException as exc:
                     issues.append(Issue("synchronize", exc))
             try:
-                sampler.t1 = sampler.now()
+                timer.t1 = timer.now()
             except BaseException as exc:
                 issues.append(Issue("t1", exc))
-            stage = "final"
-            sampler.final = sampler.read("final")
+            if sampler is not None:
+                stage = "final"
+                sampler.final = sampler.read("final")
     except BaseException as exc:
         issues.append(Issue(stage, exc))
     finally:
-        sampler.close()
+        if sampler is not None:
+            sampler.close()
 
     if reset:
         try:
@@ -530,7 +570,11 @@ def _measure[I, T](
                 issues.append(Issue("output", ValueError("Нет ссылки на публикацию")))
         elif not issues:
             issues.append(Issue("output", ValueError("Построение должно вернуть BuildResult")))
-    repeat = sampler.snapshot(policy, vram, encoded_rows)
+    repeat = (
+        sampler.snapshot(policy, vram, encoded_rows)
+        if sampler is not None
+        else _ControlRepeat(policy, timer.t0, timer.t1, (), vram, encoded_rows, bool(issues))
+    )
     if not issues:
         try:
             repeat.row()
@@ -540,7 +584,7 @@ def _measure[I, T](
     if issues:
         primary = _primary_error(issues)
         vars(primary)["_measurement_failure"] = Failure(
-            repeat, tuple(issues), tuple(sampler.internal)
+            repeat, tuple(issues), tuple(sampler.internal) if sampler is not None else ()
         )
         raise primary
     return Measurements(repeat, result)
@@ -555,7 +599,11 @@ def summarize(repeats: Sequence[Repeat]) -> dict[str, int | float | None]:
         raise ValueError("Требуется полная измерительная серия D09")
     rows = []
     for number, repeat in enumerate(repeats, 1):
-        if repeat.failed or repeat.policy != replace(first, number=number):
+        if (
+            isinstance(repeat, _ControlRepeat)
+            or repeat.failed
+            or repeat.policy != replace(first, number=number)
+        ):
             raise ValueError("Сбой, разные условия или неверный порядок повторов D09")
         rows.append(repeat.row())
     times = [r["duration_ns"] for r in rows]
