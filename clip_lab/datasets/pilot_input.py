@@ -70,6 +70,7 @@ class PilotMetadata:
     color: str
     split_sha256: str
     images_sha256: str
+    profile: bytes
     profile_sha256: str
     extract_sha256: str
     extract_file_sha256: str
@@ -225,6 +226,7 @@ def verify_pilot_metadata(*, expected_profile_sha256: str) -> PilotMetadata:
         metadata = PilotMetadata(
             root=_ROOT,
             **value,
+            profile=canonical(p),
             profile_sha256=expected_profile_sha256,
             extract_sha256=p["verified_part_sha256"],
             extract_file_sha256=hashlib.sha256(raw).hexdigest(),

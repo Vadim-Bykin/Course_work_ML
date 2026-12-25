@@ -570,6 +570,11 @@ def _measure[I, T](
                 issues.append(Issue("output", ValueError("Нет ссылки на публикацию")))
         elif not issues:
             issues.append(Issue("output", ValueError("Построение должно вернуть BuildResult")))
+        else:
+            for issue in issues:
+                count = getattr(issue.error, "_gallery_encoded_rows", None)
+                if issue.stage == "operation" and type(count) is int and 0 <= count <= policy.units:
+                    encoded_rows = count
     repeat = (
         sampler.snapshot(policy, vram, encoded_rows)
         if sampler is not None

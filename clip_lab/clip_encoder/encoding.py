@@ -179,6 +179,8 @@ class ClipSession:
         kind: type[ImageSample] | type[TextInput],
         seen: set[str],
         start: int,
+        *,
+        diagnostic: Any = None,
     ) -> EmbeddingBatch:
         if not isinstance(items, Sequence) or not len(items):
             raise ValueError("Ожидался непустой пакет")
@@ -202,10 +204,14 @@ class ClipSession:
                 batch = {k: t.to(self.device) for k, t in inputs.items()}
                 for value in batch.values():
                     check_tensor(value, self.device)
+                if diagnostic is not None:
+                    diagnostic.capture(tuple(ids), batch)
                 output = method(**batch, return_dict=True)
                 if not hasattr(output, "pooler_output"):
                     raise RuntimeError("Изменился контракт CLIP: нет pooler_output")
                 unit = normalize(output.pooler_output, len(ids), self.device)
+                if diagnostic is not None:
+                    diagnostic.projection(output.pooler_output)
                 return EmbeddingBatch(tuple(ids), unit.cpu().contiguous().numpy())
             except Exception as error:
                 error.add_note(f"Пакет, строки {start}–{start + len(ids) - 1}")

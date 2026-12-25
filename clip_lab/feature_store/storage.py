@@ -330,14 +330,21 @@ def _compatible(plan: FeaturePlan, ref: FeatureRef) -> None:
         raise IncompatibleVersion("В плане закреплена другая V")
 
 
-def _check_candidate(plan: FeaturePlan, ref: FeatureRef, owner: Producer) -> None:
+def _check_candidate(
+    plan: FeaturePlan, ref: FeatureRef, owner: Producer, *, vectors_sha256: str | None = None
+) -> None:
     """Без выдачи матрицы и без подтверждения автора. Только для сверки отчёта."""
     _compatible(plan, ref)
     if (owner.run_id, owner.build) != (ref.run_id, ref.build):
         raise UnconfirmedOrigin("Чужой кандидат")
     parts = _area(ref.scope, ref.modality, owner.run_id, owner.build)
     directory = _directory(plan.root, *parts, ref.feature_version)
-    with _verify(directory, plan, ref):
+    with _verify(directory, plan, ref) as view:
+        if (
+            vectors_sha256 is not None
+            and hashlib.sha256(view.vectors).hexdigest() != vectors_sha256
+        ):
+            raise CorruptVersion("Строки отличаются от результата кодирования")
         raw = canonical(owner.receipt(ref.feature_version)) + b"\n"
         if hashlib.sha256(raw).hexdigest() != ref.run_sha256:
             raise UnconfirmedOrigin("Квитанция не соответствует запуску")

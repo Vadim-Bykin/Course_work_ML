@@ -616,7 +616,9 @@ def test_failure_in_generator(plan, exc, reason):
     assert info["reason"] == reason and info["publication_phase"] == "write"
     assert info["batch"] == 2 and info["build"] == 1 and info["phase"] == "measure"
     assert (plan.root / info["staging"]) == original.staging and original.staging.is_dir()
-    assert b"private" not in end.path.read_bytes() and str(plan.root) not in end.path.read_text()
+    assert b"private" not in end.path.read_bytes() and str(plan.root) not in end.path.read_text(
+        encoding="utf-8"
+    )
     assert end.report["config"]["batch_size"] == 32
     retry = begin_run(plan, retry_of=end.run_id)
     assert finish_run(retry, failure=original).report["error"]["staging"] is None
@@ -1215,7 +1217,9 @@ def test_output_failure(plan, index, mismatch):
             type="StoreError",
         )
     ]
-    assert b"SECRET" not in end.path.read_bytes() and str(plan.root) not in end.path.read_text()
+    assert b"SECRET" not in end.path.read_bytes() and str(plan.root) not in end.path.read_text(
+        encoding="utf-8"
+    )
     for (feature, _), ref in zip(plan.slots(), refs, strict=True):
         with pytest.raises(UnconfirmedOrigin):
             open_verified(ref, Expected(feature, None))

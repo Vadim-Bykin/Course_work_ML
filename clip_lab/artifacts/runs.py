@@ -358,6 +358,14 @@ def _scores(spec: dict, result: dict) -> tuple[bool, bool]:
         "acceptance_eligible before after deltas",
     )
     images, texts = spec["images"], spec["texts"]
+    # Для двух штатных выходов CLIP сравниваем исходные логиты, не косинусы.
+    # Тип сравнения задаёт независимый план, никогда не проверяемый результат.
+    logits = (
+        spec["before"][0] in ("logits_image", "logits_text")
+        and spec["after"][0] == "manual_logits"
+        and spec["before"][1:] == spec["after"][1:]
+        and (spec["atol"], spec["rtol"]) == (1e-4, 1e-3)
+    )
     matrices = result["scores"]
     _require(type(matrices) is list and len(matrices) == 2, "первичные ответы")
     for mat in matrices:
@@ -368,7 +376,8 @@ def _scores(spec: dict, result: dict) -> tuple[bool, bool]:
                 type(row) is list
                 and len(row) == len(texts)
                 and all(
-                    type(x) is float and math.isfinite(x) and abs(x) <= 1 + _COS_TOL for x in row
+                    type(x) is float and math.isfinite(x) and (logits or abs(x) <= 1 + _COS_TOL)
+                    for x in row
                 )
                 for row in mat
             ),
