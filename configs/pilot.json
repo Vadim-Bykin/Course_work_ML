@@ -1,0 +1,15 @@
+{
+  "schema_version": 1, "series": "E0", "protocol": "pilot-v1",
+  "model_config": "configs/model.json",
+  "compute_request": {"software_backend": "torch", "attention_policy": "auto",
+    "precision": "fp32", "tf32": false, "autocast": false},
+  "verified_part": "data/pilot-inputs/bloodmnist-train.json",
+  "verified_part_sha256": "ea80d13e0ee249c400cc3bde918107dd69e556e9819264603b3a2c850c61f1de",
+  "dataset_id": "bloodmnist_224", "split": "train", "selection": "first-by-id",
+  "count": 128, "tail_count": 127, "controls": "e1.2-v1", "seed": null,
+  "ids_sha256": "95dc502631db45043fdd93eca90192339441ac584c68bea402939fd0c45585e4",
+  "tail_ids_sha256": "0e05d1ba09684c991a7f4ec723a5951989a45d3742ada58844b2fa60c111ae9f",
+  "device": "cuda", "compare_cpu": true, "batch_size": 32,
+  "operations": ["image_batch", "texts", "gallery_build"],
+  "ram": {"method": "windows_working_set", "interval_ms": 10}
+}
